@@ -50,7 +50,7 @@ class Lexer():
             match (kind):
                 case TokenType.SKIP:
                     pass
-                case TokenType.COMMENT:
+                case TokenType.COMMENT | TokenType.BLOCK_COMMENT:
                     pass
                 case _:
                     # Token生成

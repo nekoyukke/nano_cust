@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from typing import Any
 
@@ -20,6 +20,7 @@ class Context():
     sprites_func: dict[SpriteSymbol, list[FunctionSymbol]]
     sprites_args: dict[SpriteSymbol, list[ArgsSymbol]]
     entry: FunctionSymbol | None = None
+    sprite_fields: dict[SpriteSymbol, list[VariableSymbol]] = field(default_factory=dict)
 
     def __repr__(self) -> str:
         def fmt_sym(s: Symbol) -> str:

@@ -1,8 +1,9 @@
 {
   "comments": {
-    "lineComment": "//"
+    "lineComment": "//",
+    "blockComment": [ "/*", "*/" ]
   },
-  "wordPattern": "(-?\\d+(?:\\.\\d+)?)|([A-Za-z_][A-Za-z0-9_]*)",
+  "wordPattern": "(-?\\d+(?:\\.\\d+)?)|([A-Za-z_぀-ヿ㐀-鿿][A-Za-z0-9_぀-ヿ㐀-鿿]*)",
   "indentationRules": {
     "increaseIndentPattern": "^((?!//).)*(\\{|\\[|\\()\\s*$",
     "decreaseIndentPattern": "^\\s*(\\}|\\]|\\))"

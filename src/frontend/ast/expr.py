@@ -30,6 +30,7 @@ class BinaryExpr(Expr):
 class UnaryKind(Enum):
     PLUS = "+"
     MINUS = "-"
+    NOT = "!"
 
 @dataclass(repr=False)
 class UnaryExpr(Expr):
@@ -62,10 +63,11 @@ class LogicExpr(Expr):
 
 class AssignKind(Enum):
     ASSIGN = r'='
-    PULS = r'\+='
+    PLUS = r'\+='
     MINUS = r'-='
     MULT = r'\*='
     DIV = r'/='
+    MOD = r'%='
 
 @dataclass(repr=False)
 class AssignExpr(Expr):
@@ -121,6 +123,10 @@ class NullLiteral(Literal):
 @dataclass(repr=False)
 class StringLiteral(Literal):
     string:str
+
+@dataclass(repr=False)
+class ThisExpr(Expr):
+    pass
 
 @dataclass(repr=False)
 class NewExpr(Expr):

@@ -39,6 +39,8 @@ BUILTIN_FUNCTIONS: dict[str, tuple[types.Type, list[types.Type]]] = {
     "MouseY": (types.NumberType(), []),
     "Random": (types.NumberType(), [types.NumberType(), types.NumberType()]),
     "Join": (types.StringType(), [types.StringType(), types.StringType()]),
+    "ToString": (types.StringType(), [types.NumberType()]),
+    "ToNumber": (types.NumberType(), [types.StringType()]),
     "LetterOf": (types.StringType(), [types.NumberType(), types.StringType()]),
     "TextLength": (types.NumberType(), [types.StringType()]),
     "Contains": (types.BooleanType(), [types.StringType(), types.StringType()]),
@@ -86,6 +88,7 @@ class Resolver():
         self.error:list[KinakoBaseError] = []
         self.ret_tp: types.Type | None = None
         self.sprite_sym:symbol.SpriteSymbol | None = None
+        self.current_class:symbol.ClassSymbol | None = None
         self.force_type = force_type
 
     def CallTypeError(self, message: str, node: base.ASTNode) -> None:
@@ -343,6 +346,32 @@ class Resolver():
         self.ctx.sprites_func[self.sprite_sym] = []
         self.ctx.sprites_variable[self.sprite_sym] = []
         self.declare_sprite_types(node)
+        # Sprite fields live in the sprite scope, so every function can use
+        # them by name; locals and parameters shadow them.  Initializers run
+        # once at startup (see IRGen's sprite init block).
+        self.ctx.sprite_fields[self.sprite_sym] = []
+        for field_symbol, field_node in zip(sprite_symbol.fields, node.fields):
+            field_type = self.TypeDef2Type(field_node.contract)
+            field_node.tp = field_type
+            field_node.name.sym = field_symbol
+            self.ctx.val_type[field_symbol] = field_type
+            self.scope.sym[field_symbol.name] = field_symbol
+            self.ctx.sprite_fields[self.sprite_sym].append(field_symbol)
+            self.ctx.sprites_variable[self.sprite_sym].append(field_symbol)
+        for field_symbol, field_node in zip(sprite_symbol.fields, node.fields):
+            if field_node.left is not None:
+                initializer_type = self.visit_expr(field_node.left)
+                field_type = self.ctx.val_type[field_symbol]
+                range_initializer = (
+                    isinstance(field_type, types.ListType)
+                    and isinstance(field_type.element, types.NumberType)
+                    and isinstance(initializer_type, types.RangeType)
+                )
+                if initializer_type is not None and initializer_type != field_type and not range_initializer:
+                    self.CallTypeError(
+                        f"型が違います。設定元:{field_type}, 検知先: {initializer_type}",
+                        field_node,
+                    )
         for function_symbol, function_node in zip(sprite_symbol.functions, node.functions):
             self.ctx.sprites_args[self.sprite_sym] += function_symbol.parms
             self.ctx.sprites_func[self.sprite_sym].append(function_symbol)
@@ -363,6 +392,8 @@ class Resolver():
         # no
         # getter
         sym_cls = self.ctx.types[node.name.ident]
+        previous_class = self.current_class
+        self.current_class = sym_cls
         # fuckin'program
         self.scope = self.scope.push()
         # for mb, ms in zip(node.member, sym_cls.member): # ms looks like Microsoft.
@@ -410,6 +441,7 @@ class Resolver():
             self.scope = self.scope.pop()# pop
             self.ret_tp = None
         self.scope = self.scope.pop()# pop corn🍿
+        self.current_class = previous_class
         return
 
     def visit_expr(self, node:expr.Expr) -> types.Type | None:
@@ -482,6 +514,20 @@ class Resolver():
                 if not (lt and rt):
                     self.CallTypeError("型演算が失敗しました。", node)
                     return None
+                if node.op is not expr.AssignKind.ASSIGN:
+                    if isinstance(lt, types.NumberType) and isinstance(rt, types.NumberType):
+                        return lt
+                    if (
+                        node.op is expr.AssignKind.PLUS
+                        and isinstance(lt, types.StringType)
+                        and isinstance(rt, types.StringType)
+                    ):
+                        return lt
+                    self.CallTypeError(
+                        f"複合代入は number 型どうし（+= は string 型どうしも可）にだけ適用できます。{lt}と{rt}",
+                        node,
+                    )
+                    return lt if self.force_type else None
                 if lt == rt:
                     return lt
                 self.CallTypeError(f"型が違います。{lt}と{rt}", node)
@@ -495,6 +541,11 @@ class Resolver():
                 return types.RangeType() if self.force_type else None
             case expr.UnaryExpr():
                 operand_type = self.visit_expr(node.expr)
+                if node.op is expr.UnaryKind.NOT:
+                    if not isinstance(operand_type, types.BooleanType):
+                        self.CallTypeError("単項 ! は boolean 型にだけ適用できます。", node)
+                        return types.BooleanType() if self.force_type else None
+                    return types.BooleanType()
                 if not isinstance(operand_type, types.NumberType):
                     self.CallTypeError("単項 + / - は number 型にだけ適用できます。", node)
                     return types.NumberType() if self.force_type else None
@@ -592,12 +643,31 @@ class Resolver():
                             return types.Function(types.NumberType(), [])
                         if node.member.ident == "clear":
                             return types.Function(types.NumberType(), [])
+                        if node.member.ident == "insert":
+                            return types.Function(types.NumberType(), [types.NumberType(), base.element])
+                        if node.member.ident == "remove":
+                            return types.Function(types.NumberType(), [types.NumberType()])
+                        if node.member.ident == "contains":
+                            return types.Function(types.BooleanType(), [base.element])
+                        if node.member.ident == "indexOf":
+                            return types.Function(types.NumberType(), [base.element])
+                        self.CallError(
+                            f"リストに '{node.member.ident}' というメソッドはありません。"
+                            "使えるのは push / pop / length / clear / insert / remove / contains / indexOf です",
+                            node.member,
+                        )
+                        return None
                     case types.StringType():
                         pass
                     case types.BooleanType():
                         pass
                     case _:
                         raise
+            case expr.ThisExpr():
+                if self.current_class is None:
+                    self.CallError("this はクラスのメソッド内でのみ使えます", node)
+                    return None
+                return types.UserDefType(self.current_class)
             case expr.BoolLiteral():
                 return types.BooleanType()
 

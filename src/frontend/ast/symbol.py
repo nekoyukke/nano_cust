@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from src.frontend.ast.abc_class import Symbol
 from src.frontend.ast.stmt import Stmt
@@ -34,6 +34,7 @@ class SpriteSymbol(Symbol):
     name: str
     functions: list[FunctionSymbol]
     decl: Stmt
+    fields: list[VariableSymbol] = field(default_factory=list)
     def __hash__(self):
         return hash((self.name, id(self.functions), id(self.decl)))
 

@@ -3,6 +3,7 @@ from enum import Enum
 class TokenType(Enum):
     # 演算子
     COMMENT = r'//[^\n]*'
+    BLOCK_COMMENT = r'/\*[\s\S]*?\*/'
     
     DOUBLE_DOT = r'\.\.'
     DOT = r'\.'
@@ -12,6 +13,12 @@ class TokenType(Enum):
     NE = r'!='
     LE = r'<='
     GE = r'>='
+    PLUS_ASSIGN = r'\+='
+    MINUS_ASSIGN = r'-='
+    MULT_ASSIGN = r'\*='
+    DIV_ASSIGN = r'/='
+    MOD_ASSIGN = r'%='
+    NOT = r'!'
     
     PLUS = r'\+'
     MINUS = r'-'
@@ -48,6 +55,9 @@ class TokenType(Enum):
     SAVE = r'save\b'
     UNSAVE = r'unsave\b'
     NEW = r'new\b'
+    TRUE = r'true\b'
+    FALSE = r'false\b'
+    THIS = r'this\b'
 
     # キーワード
     LABRACKET = r'<'
@@ -67,7 +77,7 @@ class TokenType(Enum):
     SKIP = r'\s+'
     STRING = r'"(\\.|[^"\\])*"'
     NUMBER  = r'\d+'
-    ID = r'[a-zA-Z_][a-zA-Z0-9_]*'
+    ID = r'[a-zA-Z_\u3040-\u30ff\u3400-\u9fff][a-zA-Z0-9_\u3040-\u30ff\u3400-\u9fff]*'
 
 
     # 特殊

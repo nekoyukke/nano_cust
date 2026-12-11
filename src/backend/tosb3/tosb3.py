@@ -7,10 +7,10 @@ from hashlib import md5
 from pathlib import Path
 from typing import Any
 
-from src.backend.ir.boolexpr import And, Eq, Ge, Gt, Le, Lt, Ne, Not, Or
+from src.backend.ir.boolexpr import And, Eq, Ge, Gt, Le, Lt, Ne, Not, Or, Truthy
 from src.backend.ir.expr import Add, BuiltinBoolExpr, BuiltinExpr, Div, ImmExpr, Mod, Mul, Sub, VariableExpr
 from src.backend.ir.flow import Block, Branch, BuiltinCall, Call, Return, While
-from src.backend.ir.list import ListGet, ListLength
+from src.backend.ir.list import ListContains, ListGet, ListIndexOf, ListLength
 from src.backend.ir.module import Function, Module, Sprite
 from src.backend.ir.stmt import (
     ListDelete,
@@ -128,6 +128,23 @@ class SB3Emitter:
             # while blocks refer to them as [display-name, broadcast-id].
             self.broadcasts[identifier] = message
             self.broadcast_ids[message] = identifier
+        # Sprite field initializers: Main runs its own init inline, then
+        # broadcast-and-waits each other sprite's init before main starts.
+        self.entry_sprite_index = next(
+            (index for index, sprite in enumerate(self.sprites)
+             if self.module.entry_point in sprite.func),
+            None,
+        )
+        self.init_broadcasts: dict[int, str] = {}
+        if not self.flattened:
+            for index, sprite in enumerate(self.sprites):
+                if index == self.entry_sprite_index or not sprite.init.instr:
+                    continue
+                message = f"__nc_init_{index}_{sprite.name}__"
+                identifier = self.new_id("broadcast")
+                self.broadcasts[identifier] = message
+                self.broadcast_ids[message] = identifier
+                self.init_broadcasts[index] = message
 
     def find_cross_sprite_functions(self) -> set[Function]:
         """Return only functions that are actually reached from another sprite."""
@@ -149,6 +166,8 @@ class SB3Emitter:
             if function not in self.live_functions:
                 continue
             visit_block(function.instr, owner)
+        for owner, sprite in enumerate(self.sprites):
+            visit_block(sprite.init, owner)
         return cross_sprite_functions
 
     def find_live_functions(self) -> set[Function]:
@@ -171,6 +190,8 @@ class SB3Emitter:
                     callees.extend(called_by(instruction.body))
             return callees
 
+        for sprite in self.sprites:
+            pending.extend(called_by(sprite.init))
         while pending:
             function = pending.pop()
             for callee in called_by(function.instr):
@@ -184,6 +205,10 @@ class SB3Emitter:
         reads: set[int] = set()
 
         def read_expr(value: Any) -> None:
+            if isinstance(value, (Function, Sprite, Module)):
+                # Call targets form cycles; their bodies are collected
+                # separately through live_functions.
+                return
             if isinstance(value, VariableExpr):
                 reads.add(id(value.value))
                 return
@@ -195,25 +220,17 @@ class SB3Emitter:
                     read_expr(item)
 
         def collect(block: Block) -> None:
+            # Generic dataclass walk: every VariableExpr anywhere in the
+            # instruction (builtin arguments and list indices included) is
+            # a read.  A Move target is a bare Variable, not a VariableExpr,
+            # so stores do not count as reads.
             for instruction in block.instr:
-                if isinstance(instruction, Move):
-                    read_expr(instruction.value)
-                elif isinstance(instruction, (ListSet, ListInsert, ListPush)):
-                    read_expr(instruction.index if hasattr(instruction, "index") else instruction.value)
-                    if hasattr(instruction, "value"):
-                        read_expr(instruction.value)
-                elif isinstance(instruction, Branch):
-                    read_expr(instruction.cond); collect(instruction.true_label)
-                    if instruction.false_label is not None: collect(instruction.false_label)
-                elif isinstance(instruction, While):
-                    read_expr(instruction.cond); collect(instruction.body)
-                elif isinstance(instruction, Return) and instruction.value is not None:
-                    read_expr(instruction.value)
-                elif isinstance(instruction, Call):
-                    for parameter in instruction.params: read_expr(parameter)
+                read_expr(instruction)
 
         for function in self.live_functions:
             collect(function.instr)
+        for sprite in self.sprites:
+            collect(sprite.init)
 
         def prune(block: Block) -> None:
             kept: list[Stmt] = []
@@ -234,6 +251,8 @@ class SB3Emitter:
 
         for function in self.live_functions:
             prune(function.instr)
+        for sprite in self.sprites:
+            prune(sprite.init)
 
     def function_requires_return_flag(self, function: Function) -> bool:
         """Whether this function needs a runtime flag to implement early return."""
@@ -417,6 +436,17 @@ class SB3Emitter:
                 }
                 self.reporter_input(block_id, "NUM", self.expr(expression.params[0]))
                 return block_id
+            if expression.name == "ToString":
+                # Scratch's join coerces its inputs to strings.
+                block_id = self.block("operator_join", parent=parent)
+                self.reporter_input(block_id, "STRING1", self.expr(expression.params[0]))
+                self.reporter_input(block_id, "STRING2", self.primitive(String("")))
+                return block_id
+            if expression.name == "ToNumber":
+                block_id = self.block("operator_add", parent=parent)
+                self.reporter_input(block_id, "NUM1", self.expr(expression.params[0]))
+                self.reporter_input(block_id, "NUM2", self.primitive(Number(0)))
+                return block_id
             try:
                 opcode, inputs = reporters[expression.name]
             except KeyError as error:
@@ -427,6 +457,31 @@ class SB3Emitter:
             return block_id
         if isinstance(expression, ListLength):
             return self.list_length(expression.list_id, parent)
+        if isinstance(expression, ListContains):
+            block_id = self.block("data_listcontainsitem", parent=parent)
+            self.blocks[block_id]["fields"] = {"LIST": [expression.list_id.list_name, self.list_id(expression.list_id)]}
+            self.reporter_input(block_id, "ITEM", self.expr(expression.value))
+            return block_id
+        if isinstance(expression, ListIndexOf):
+            # Scratch reports a one-based index, or 0 when absent; subtracting
+            # one gives nano_cust's zero-based index, or -1 when absent.
+            block_id = self.block("operator_subtract", parent=parent)
+            item_number = self.block("data_itemnumoflist", parent=block_id)
+            self.blocks[item_number]["fields"] = {"LIST": [expression.list_id.list_name, self.list_id(expression.list_id)]}
+            self.reporter_input(item_number, "ITEM", self.expr(expression.value))
+            self.reporter_input(block_id, "NUM1", item_number)
+            self.reporter_input(block_id, "NUM2", self.primitive(Number(1)))
+            return block_id
+        if isinstance(expression, Truthy):
+            # Boolean cells hold 1/0 from literals and defaults, but a stored
+            # comparison holds Scratch's true/false.  Accept both spellings.
+            block_id = self.block("operator_or", parent=parent)
+            for input_name, literal in (("OPERAND1", Number(1)), ("OPERAND2", String("true"))):
+                equals = self.block("operator_equals", parent=block_id)
+                self.reporter_input(equals, "OPERAND1", self.expr(expression.value))
+                self.reporter_input(equals, "OPERAND2", self.primitive(literal))
+                self.reporter_input(block_id, input_name, equals)
+            return block_id
         if isinstance(expression, ListGet):
             block_id = self.block("data_itemoflist", parent=parent)
             self.reporter_input(block_id, "INDEX", self.one_based(expression.index))
@@ -511,7 +566,8 @@ class SB3Emitter:
         block_id = self.block("procedures_call", parent=parent)
         self.blocks[block_id]["mutation"] = {
             "tagName": "mutation", "children": [], "proccode": proccode,
-            "argumentids": json.dumps(argument_ids), "warp": "false",
+            "argumentids": json.dumps(argument_ids),
+            "warp": "false" if "unwarp" in callee.annotations else "true",
         }
         for argument_id, value in zip(argument_ids, values):
             self.reporter_input(block_id, argument_id, value)
@@ -939,7 +995,8 @@ class SB3Emitter:
         self.blocks[prototype]["mutation"] = {
             "tagName": "mutation", "children": [], "proccode": proccode,
             "argumentids": json.dumps(argument_ids), "argumentnames": json.dumps(names),
-            "argumentdefaults": json.dumps(["" for _ in names]), "warp": "false",
+            "argumentdefaults": json.dumps(["" for _ in names]),
+            "warp": "false" if "unwarp" in function.annotations else "true",
         }
         self.blocks[definition]["inputs"] = {"custom_block": [1, prototype]}
         old_function = self.current_function
@@ -984,19 +1041,39 @@ class SB3Emitter:
 
         if self.module.entry_point in sprite.func:
             hat = self.block("event_whenflagclicked", top=True)
-            entry_call = self.procedure_call_inputs(
-                self.module.entry_point, [], hat, manage_return_flag=False
-            )
+            sequence: list[str] = []
             if self.module.entry_point in self.functions_requiring_return_flag:
                 assert self.return_flag_id is not None
-                clear = self.set_internal_variable(
+                sequence.append(self.set_internal_variable(
                     "__nc_backend_return_flag__", self.return_flag_id,
                     self.primitive(Number(0)), hat,
-                )
-                self.blocks[hat]["next"] = clear
-                self.blocks[clear]["next"] = entry_call
-            else:
-                self.blocks[hat]["next"] = entry_call
+                ))
+            # Field initializers first: this sprite's inline, then every
+            # other sprite's through broadcast-and-wait, then main.
+            init_first = self.emit_statements(sprite.init.instr, hat)
+            if init_first is not None:
+                sequence.append(init_first)
+            for message in self.init_broadcasts.values():
+                broadcast = self.block("event_broadcastandwait", parent=hat)
+                self.blocks[broadcast]["fields"] = {
+                    "BROADCAST_OPTION": [message, self.broadcast_ids[message]]
+                }
+                sequence.append(broadcast)
+            sequence.append(self.procedure_call_inputs(
+                self.module.entry_point, [], hat, manage_return_flag=False
+            ))
+            first: str | None = None
+            previous: str | None = None
+            for block_id in sequence:
+                first, previous = self.link(first, previous, block_id)
+            self.blocks[hat]["next"] = first
+        elif sprite.init.instr and self.current_sprite_index in self.init_broadcasts:
+            message = self.init_broadcasts[self.current_sprite_index]
+            hat = self.block("event_whenbroadcastreceived", top=True)
+            self.blocks[hat]["fields"] = {
+                "BROADCAST_OPTION": [message, self.broadcast_ids[message]]
+            }
+            self.blocks[hat]["next"] = self.emit_statements(sprite.init.instr, hat)
 
         used_variable_ids = {
             field[1]

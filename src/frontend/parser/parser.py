@@ -252,17 +252,25 @@ class Parser():
         name = self.consume(TokenType.ID, "Sprite name is required")
         self.consume(TokenType.LBRACE, "Sprite body must start with '{'")
         functions: list[_stmt.FunctionDeclStmt] = []
+        fields: list[_stmt.VariableDeclStmt] = []
         while not self.check(TokenType.RBRACE):
             if self.is_at_end():
                 self.CallError("Sprite body is not closed", _expr.Variable(name.line, name.column, name.len, name.value))
-            if not (self.check(TokenType.FN) or self.check(TokenType.AT)):
-                self.CallError("Sprite body may only contain function declarations", _expr.Variable(sprite_token.line, sprite_token.column, sprite_token.len, sprite_token.value))
-            functions.append(self.fndefine_node())
+            if self.check(TokenType.LET):
+                fields.append(self.let_node())
+            elif self.check(TokenType.FN) or self.check(TokenType.AT):
+                functions.append(self.fndefine_node())
+            else:
+                self.CallError(
+                    "Sprite body may only contain field (let) and function declarations",
+                    _expr.Variable(sprite_token.line, sprite_token.column, sprite_token.len, sprite_token.value),
+                )
         self.consume(TokenType.RBRACE, "Sprite body must end with '}'")
         return _stmt.SpriteDeclStmt(
             sprite_token.line, sprite_token.column, sprite_token.len,
             _expr.Variable(name.line, name.column, name.len, name.value),
-            functions
+            functions,
+            fields,
         )
 
     def get_variable(self, message:str) -> _expr.Variable:
@@ -353,9 +361,19 @@ class Parser():
         while self.check(TokenType.AT):
             self.advance()
             annotation = self.consume(TokenType.ID, "@ の後にはアノテーション名が必要です")
-            if annotation.value not in {"inline", "leaf", "pure"}:
+            if annotation.value not in {"inline", "leaf", "pure", "warp", "unwarp"}:
                 self.CallError(
                     f"未対応のアノテーション: @{annotation.value}",
+                    _base.ASTNode(annotation.line, annotation.column - 1, annotation.len + 1),
+                )
+            if annotation.value in annotations:
+                self.CallError(
+                    f"アノテーションが重複しています: @{annotation.value}",
+                    _base.ASTNode(annotation.line, annotation.column - 1, annotation.len + 1),
+                )
+            if {annotation.value, "warp" if annotation.value == "unwarp" else "unwarp"} <= set(annotations + [annotation.value]) and annotation.value in {"warp", "unwarp"}:
+                self.CallError(
+                    "@warp と @unwarp は同時には指定できません",
                     _base.ASTNode(annotation.line, annotation.column - 1, annotation.len + 1),
                 )
             annotations.append(annotation.value)
@@ -534,6 +552,11 @@ class Parser():
         return self.right_binary_op(self.logical_or, 
             {
                 TokenType.ASSIGN:_expr.AssignKind.ASSIGN,
+                TokenType.PLUS_ASSIGN:_expr.AssignKind.PLUS,
+                TokenType.MINUS_ASSIGN:_expr.AssignKind.MINUS,
+                TokenType.MULT_ASSIGN:_expr.AssignKind.MULT,
+                TokenType.DIV_ASSIGN:_expr.AssignKind.DIV,
+                TokenType.MOD_ASSIGN:_expr.AssignKind.MOD,
             },
             self._make_assign
         )
@@ -571,12 +594,17 @@ class Parser():
     
     def prefix(self) -> _expr.Expr:
         # prefix (前置演算)
-        if self.match(TokenType.MINUS, TokenType.PLUS):
+        if self.match(TokenType.MINUS, TokenType.PLUS, TokenType.NOT):
             operator_token = self.previous()
             right = self.prefix() # 自分自身を再帰的に呼ぶ
+            kind = {
+                TokenType.MINUS: _expr.UnaryKind.MINUS,
+                TokenType.PLUS: _expr.UnaryKind.PLUS,
+                TokenType.NOT: _expr.UnaryKind.NOT,
+            }[operator_token.type]
             return _expr.UnaryExpr(
                 operator_token.line, operator_token.column, operator_token.len,
-                right, _expr.UnaryKind.MINUS if operator_token.type==TokenType.MINUS else _expr.UnaryKind.PLUS
+                right, kind
             )
         
         return self.postfix()
@@ -617,6 +645,15 @@ class Parser():
                 expr = self._expr_entry()
                 self.consume(TokenType.RPAREN, "')'が閉じられていません！！")
                 return expr
+            case TokenType.TRUE | TokenType.FALSE:
+                self.advance()
+                return _expr.BoolLiteral(
+                    current.line, current.column, current.len,
+                    current.type == TokenType.TRUE,
+                )
+            case TokenType.THIS:
+                self.advance()
+                return _expr.ThisExpr(current.line, current.column, current.len)
             case TokenType.STRING:
                 self.advance()
                 return _expr.StringLiteral(

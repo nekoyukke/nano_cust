@@ -52,3 +52,9 @@ class Or(BoolExpr):
 @dataclass
 class Not(BoolExpr):
     value: BoolExpr
+
+
+@dataclass
+class Truthy(BoolExpr):
+    """A boolean stored in a scalar cell (1/0 or Scratch's true/false)."""
+    value: Expr

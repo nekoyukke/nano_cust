@@ -16,3 +16,10 @@ class ListLength(Expr):
 class ListContains(BoolExpr):
     list_id: ListInfo
     value: Expr
+
+
+@dataclass
+class ListIndexOf(Expr):
+    """Zero-based index of a value, or -1 when absent."""
+    list_id: ListInfo
+    value: Expr

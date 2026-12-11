@@ -40,6 +40,7 @@ class ClassDeclStmt(Stmt):
 class SpriteDeclStmt(Stmt):
     name: _expr.Variable
     functions: list[FunctionDeclStmt]
+    fields: list[VariableDeclStmt] = field(default_factory=list)
 
 # そのほか
 

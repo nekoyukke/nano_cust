@@ -106,6 +106,9 @@ sprite Main {
     }
 
 
+    // 毎フレーム描画するゲームループなので warp を外す
+    // （warp のままだと 1 フレームに何百回も回ってしまう）
+    @unwarp
     fn main() -> int {
 
         let p1: Vector3 = new Vector3;

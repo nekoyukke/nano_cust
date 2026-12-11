@@ -92,6 +92,8 @@ class Sprite():
     lists: list[ListInfo]
     variables: list[Variable]
     name: str = "Sprite"
+    # Field initializers, run once when the green flag is clicked.
+    init: Block = field(default_factory=lambda: Block([]))
     def __repr__(self) -> str:
         return self.format_repr()
     def format_repr(self, indent: int = 0) -> str:

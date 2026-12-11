@@ -125,9 +125,21 @@ class Collector():
         sym = symbol.SpriteSymbol(string, [], node)
         self.scope.sym[string] = sym
         self.ctx.sprite[string] = sym
+        member_names: set[str] = set()
+        for field_node in node.fields:
+            if field_node.name.ident in member_names:
+                self.CallError(f"Sprite内で'{field_node.name.ident}'はすでに宣言されています", field_node)
+                continue
+            member_names.add(field_node.name.ident)
+            field_symbol = symbol.VariableSymbol(field_node.name.ident, field_node)
+            field_node.name.sym = field_symbol
+            sym.fields.append(field_symbol)
         function_names: set[str] = set()
         for function in node.functions:
             if function.name.ident in function_names:
+                self.CallError(f"Sprite内で'{function.name.ident}'はすでに宣言されています", function)
+                continue
+            if function.name.ident in member_names:
                 self.CallError(f"Sprite内で'{function.name.ident}'はすでに宣言されています", function)
                 continue
             function_names.add(function.name.ident)
