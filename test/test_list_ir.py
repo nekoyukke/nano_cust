@@ -1,7 +1,7 @@
 import unittest
 
 from src.backend.ir.list import ListGet, ListLength
-from src.backend.ir.flow import While
+from src.backend.ir.flow import Branch, While
 from src.backend.ir.stmt import ListPush, ListReset, ListSet, Move
 from src.backend.irgen import IRGenerator
 from src.frontend.ast.context import Context
@@ -80,7 +80,21 @@ class ListIRTests(unittest.TestCase):
         sprite = module.sprites[0]
         main_instructions = sprite.func[-1].instr.instr
         self.assertTrue(any(isinstance(instruction, ListReset) for instruction in main_instructions))
-        self.assertTrue(any(isinstance(instruction, ListPush) for instruction in main_instructions))
+        # Copy-in/copy-out loops are chunked: the push lives in the inner
+        # while of the 256-iteration chunk structure.
+        def contains_push(instructions):
+            for instruction in instructions:
+                if isinstance(instruction, ListPush):
+                    return True
+                if isinstance(instruction, While) and contains_push(instruction.body.instr):
+                    return True
+                if isinstance(instruction, Branch) and (
+                    contains_push(instruction.true_label.instr)
+                    or (instruction.false_label and contains_push(instruction.false_label.instr))
+                ):
+                    return True
+            return False
+        self.assertTrue(contains_push(main_instructions))
         self.assertTrue(any(isinstance(instruction, While) for instruction in sprite.func[0].instr.instr))
 
     def test_list_length_returns_a_number_expression(self):
@@ -109,7 +123,11 @@ class ListIRTests(unittest.TestCase):
         """)
         instructions = module.sprites[0].func[0].instr.instr
         loop = next(instruction for instruction in instructions if isinstance(instruction, While))
-        self.assertTrue(any(isinstance(instruction, ListPush) for instruction in loop.body.instr))
+        inner = next(
+            instruction for instruction in loop.body.instr
+            if isinstance(instruction, While)
+        )
+        self.assertTrue(any(isinstance(instruction, ListPush) for instruction in inner.body.instr))
 
     def test_list_clear_resets_the_list(self):
         module = build("""

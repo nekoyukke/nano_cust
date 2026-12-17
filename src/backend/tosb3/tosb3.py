@@ -87,7 +87,9 @@ class SB3Emitter:
                 self.function_owner[function] = sprite_index
 
         self.live_functions = self.find_live_functions()
+        self.propagate_temp_copies()
         self.remove_dead_literal_assignments()
+        self.cyclic_functions = self.find_cyclic_functions()
 
         self.functions_requiring_return_flag = {
             function
@@ -254,6 +256,119 @@ class SB3Emitter:
         for sprite in self.sprites:
             prune(sprite.init)
 
+    def _called_functions(self, block: Block) -> list[Function]:
+        callees: list[Function] = []
+        for instruction in block.instr:
+            if isinstance(instruction, Call):
+                callees.append(instruction.callee)
+            elif isinstance(instruction, Branch):
+                callees.extend(self._called_functions(instruction.true_label))
+                if instruction.false_label is not None:
+                    callees.extend(self._called_functions(instruction.false_label))
+            elif isinstance(instruction, While):
+                callees.extend(self._called_functions(instruction.body))
+        return callees
+
+    def find_cyclic_functions(self) -> set[Function]:
+        """Functions that can be re-entered while suspended (recursion)."""
+        graph = {
+            function: self._called_functions(function.instr)
+            for function in self.live_functions
+        }
+        cyclic: set[Function] = set()
+        for start in graph:
+            seen: set[Function] = set()
+            pending = list(graph[start])
+            while pending:
+                current = pending.pop()
+                if current is start:
+                    cyclic.add(start)
+                    break
+                if current in seen:
+                    continue
+                seen.add(current)
+                pending.extend(graph.get(current, []))
+        return cyclic
+
+    def propagate_temp_copies(self) -> None:
+        """Fold ``temp = value; dst = temp`` into ``dst = value``.
+
+        Only when the temporary is read exactly once in the whole program
+        (the copy itself), so no other statement can observe the change.
+        """
+        reads: dict[int, int] = {}
+
+        def count_reads(value: Any) -> None:
+            if isinstance(value, (Function, Sprite, Module)):
+                return
+            if isinstance(value, VariableExpr):
+                reads[id(value.value)] = reads.get(id(value.value), 0) + 1
+                return
+            if is_dataclass(value):
+                for field in fields(value):
+                    count_reads(getattr(value, field.name))
+            elif isinstance(value, list):
+                for item in value:
+                    count_reads(item)
+
+        for function in self.live_functions:
+            count_reads(function.instr)
+        for sprite in self.sprites:
+            count_reads(sprite.init)
+
+        def fold(block: Block) -> None:
+            for instruction in block.instr:
+                if isinstance(instruction, Branch):
+                    fold(instruction.true_label)
+                    if instruction.false_label is not None:
+                        fold(instruction.false_label)
+                elif isinstance(instruction, While):
+                    fold(instruction.body)
+            index = 0
+            while index + 1 < len(block.instr):
+                first, second = block.instr[index], block.instr[index + 1]
+                if (
+                    isinstance(first, Move)
+                    and isinstance(second, Move)
+                    and isinstance(second.value, VariableExpr)
+                    and second.value.value is first.result
+                    and second.result is not first.result
+                    and first.result.name.startswith("__nc_runtime__.temp")
+                    and reads.get(id(first.result), 0) == 1
+                ):
+                    block.instr[index] = Move(second.result, first.value)
+                    del block.instr[index + 1]
+                    reads[id(first.result)] = 0
+                else:
+                    index += 1
+
+        for function in self.live_functions:
+            fold(function.instr)
+        for sprite in self.sprites:
+            fold(sprite.init)
+
+    def _change_by_amount(self, statement: Move) -> float | None:
+        """``x = x + k`` / ``x = x - k`` as a change-variable-by amount."""
+        value = statement.value
+        if isinstance(value, Add):
+            for side, other in ((value.left, value.right), (value.right, value.left)):
+                if (
+                    isinstance(side, VariableExpr)
+                    and side.value is statement.result
+                    and isinstance(other, ImmExpr)
+                    and isinstance(other.value, Number)
+                ):
+                    return other.value.value
+        if (
+            isinstance(value, Sub)
+            and isinstance(value.left, VariableExpr)
+            and value.left.value is statement.result
+            and isinstance(value.right, ImmExpr)
+            and isinstance(value.right.value, Number)
+        ):
+            return -value.right.value.value
+        return None
+
     def function_requires_return_flag(self, function: Function) -> bool:
         """Whether this function needs a runtime flag to implement early return."""
         return self.block_requires_return_flag(function.instr)
@@ -398,7 +513,28 @@ class SB3Emitter:
         self.reporter_input(block_id, "INDEX", self.global_list_length(name))
         return block_id
 
-    def one_based(self, index: Expr, parent: str | None = None) -> str:
+    def one_based(self, index: Expr, parent: str | None = None) -> str | list[Any]:
+        """Convert a zero-based IR index to Scratch's one-based index.
+
+        Peepholes keep the common shapes free of an extra add block:
+        ``length - 1`` (the last item) becomes ``length`` directly,
+        ``x - 1`` becomes ``x``, constants fold, and ``x + k`` merges.
+        """
+        if isinstance(index, ImmExpr) and isinstance(index.value, Number):
+            return self.primitive(Number(index.value.value + 1))
+        if isinstance(index, Sub) and isinstance(index.right, ImmExpr) \
+                and isinstance(index.right.value, Number):
+            if index.right.value.value == 1:
+                return self.expr(index.left, parent)
+            return self.expr(
+                Add(index.left, ImmExpr(Number(1 - index.right.value.value))), parent
+            )
+        if isinstance(index, Add):
+            for side, other in ((index.left, index.right), (index.right, index.left)):
+                if isinstance(side, ImmExpr) and isinstance(side.value, Number):
+                    return self.expr(
+                        Add(other, ImmExpr(Number(side.value.value + 1))), parent
+                    )
         add = self.block("operator_add", parent=parent)
         self.reporter_input(add, "NUM1", self.expr(index))
         self.reporter_input(add, "NUM2", self.primitive(Number(1)))
@@ -473,14 +609,12 @@ class SB3Emitter:
             self.reporter_input(block_id, "NUM2", self.primitive(Number(1)))
             return block_id
         if isinstance(expression, Truthy):
-            # Boolean cells hold 1/0 from literals and defaults, but a stored
-            # comparison holds Scratch's true/false.  Accept both spellings.
-            block_id = self.block("operator_or", parent=parent)
-            for input_name, literal in (("OPERAND1", Number(1)), ("OPERAND2", String("true"))):
-                equals = self.block("operator_equals", parent=block_id)
-                self.reporter_input(equals, "OPERAND1", self.expr(expression.value))
-                self.reporter_input(equals, "OPERAND2", self.primitive(literal))
-                self.reporter_input(block_id, input_name, equals)
+            # IRGen normalizes every boolean stored into a cell to 1/0
+            # (comparisons are stored as ``(bool) + 0``), so one equality
+            # test is enough.
+            block_id = self.block("operator_equals", parent=parent)
+            self.reporter_input(block_id, "OPERAND1", self.expr(expression.value))
+            self.reporter_input(block_id, "OPERAND2", self.primitive(Number(1)))
             return block_id
         if isinstance(expression, ListGet):
             block_id = self.block("data_itemoflist", parent=parent)
@@ -521,9 +655,10 @@ class SB3Emitter:
             self.reporter_input(block_id, "OPERAND", equals)
             return block_id
         if isinstance(expression, Le):
-            return self.expr(Or(Lt(expression.left, expression.right), Eq(expression.left, expression.right)), parent)
+            # Scratch has no <=; not(>) evaluates each side once.
+            return self.expr(Not(Gt(expression.left, expression.right)), parent)
         if isinstance(expression, Ge):
-            return self.expr(Or(Gt(expression.left, expression.right), Eq(expression.left, expression.right)), parent)
+            return self.expr(Not(Lt(expression.left, expression.right)), parent)
         raise NotImplementedError(f"unsupported expression: {type(expression).__name__}")
 
     def attach_substack(self, owner: str, name: str, block: Block) -> None:
@@ -534,13 +669,22 @@ class SB3Emitter:
         return self.procedure_call_inputs(call.callee, [self.expr(value) for value in call.params], parent)
 
     def can_inline(self, function: Function) -> bool:
-        """Inline only straight-line, terminal-return functions safely."""
+        """Inline only straight-line, terminal-return functions safely.
+
+        A body that calls another @inline function is not expanded: mutual
+        or self recursion through @inline would otherwise expand forever
+        in the emitter.  Such calls fall back to a normal procedure call.
+        """
         return (
             "inline" in function.annotations
             and self.function_owner[function] == self.current_sprite_index
             and bool(function.instr.instr)
             and isinstance(function.instr.instr[-1], Return)
             and not any(isinstance(statement, (Branch, While)) for statement in function.instr.instr)
+            and not any(
+                "inline" in callee.annotations
+                for callee in self._called_functions(function.instr)
+            )
         )
 
     def inline_call(self, call: Call, parent: str | None) -> str:
@@ -577,16 +721,26 @@ class SB3Emitter:
             raise RuntimeError("procedure call outside a sprite target")
 
         # Scratch has no return instruction for a custom block.  A callee sets
-        # the flag when it executes IR Return.  The flag is saved per call so
-        # recursive calls cannot stop their caller's remaining statements.
+        # the flag when it executes IR Return.  A caller that is executing
+        # has flag 0, so a non-recursive callee only needs the flag cleared
+        # before and after the call.  The flag is saved on a stack per call
+        # only when the callee can re-enter a suspended activation.
         first: str | None = None
         previous: str | None = None
-        for current in (
-            self.push_internal_return_flag(parent),
-            self.set_internal_variable("__nc_backend_return_flag__", self.return_flag_id, self.primitive(Number(0)), parent),
-            block_id,
-            self.restore_internal_return_flag(parent),
-        ):
+        if callee not in self.cyclic_functions:
+            sequence = (
+                self.set_internal_variable("__nc_backend_return_flag__", self.return_flag_id, self.primitive(Number(0)), parent),
+                block_id,
+                self.set_internal_variable("__nc_backend_return_flag__", self.return_flag_id, self.primitive(Number(0)), parent),
+            )
+        else:
+            sequence = (
+                self.push_internal_return_flag(parent),
+                self.set_internal_variable("__nc_backend_return_flag__", self.return_flag_id, self.primitive(Number(0)), parent),
+                block_id,
+                self.restore_internal_return_flag(parent),
+            )
+        for current in sequence:
             first, previous = self.link(first, previous, current)
         assert first is not None
         return first
@@ -803,6 +957,12 @@ class SB3Emitter:
                 self.reporter_input(block_id, input_name, self.expr(value))
             return block_id
         if isinstance(statement, Move):
+            change = self._change_by_amount(statement)
+            if change is not None:
+                block_id = self.block("data_changevariableby", parent=parent)
+                self.blocks[block_id]["fields"] = {"VARIABLE": [statement.result.name, self.variable_id(statement.result)]}
+                self.reporter_input(block_id, "VALUE", self.primitive(Number(change)))
+                return block_id
             block_id = self.block("data_setvariableto", parent=parent)
             self.blocks[block_id]["fields"] = {"VARIABLE": [statement.result.name, self.variable_id(statement.result)]}
             self.reporter_input(block_id, "VALUE", self.expr(statement.value))
@@ -848,6 +1008,14 @@ class SB3Emitter:
             return block_id
         if isinstance(statement, While):
             block_id = self.block("control_repeat_until", parent=parent)
+            if (
+                self.current_function not in self.functions_requiring_return_flag
+                and isinstance(statement.cond, Not)
+            ):
+                # repeat until (not x) is repeat until x with one less block.
+                self.reporter_input(block_id, "CONDITION", self.expr(statement.cond.value))
+                self.attach_substack(block_id, "SUBSTACK", statement.body)
+                return block_id
             not_active = self.block("operator_not")
             condition = (
                 self.active_condition_reporter(statement.cond)
@@ -1100,7 +1268,16 @@ class SB3Emitter:
             },
             "lists": {
                 **{
-                    self.list_id(list_info): [list_info.list_name, []]
+                    # Slot 0 of the object tables is the null object: its
+                    # address is 0, matching the initial current-object and
+                    # address-cache cells, and the first real object gets
+                    # handle 1 instead of colliding with null.
+                    self.list_id(list_info): [
+                        list_info.list_name,
+                        [0] if list_info.list_name.endswith(
+                            ("__Object_Address__", "__Object_Class__")
+                        ) else [],
+                    ]
                     for list_info in sprite.lists
                     if self.list_id(list_info) in used_list_ids
                 },

@@ -50,6 +50,10 @@ class IRGenerator:
         self.module_function: dict[tuple[symbol.FunctionSymbol, int], Function] = {}
         self.function_symbols: dict[Function, symbol.FunctionSymbol] = {}
         self.recursive_components: dict[symbol.FunctionSymbol, int] = {}
+        self.call_graph: dict[symbol.FunctionSymbol, set[symbol.FunctionSymbol]] = {}
+        # Functions that call no user function at all.  Their calls need no
+        # frame even without a hand-written @leaf annotation.
+        self.leaf_functions: set[symbol.FunctionSymbol] = set()
         self.current_function_symbol: symbol.FunctionSymbol | None = None
         self.current_annotations: set[str] = set()
         self.sprite_positions: dict[symbol.SpriteSymbol, int] = {}
@@ -68,6 +72,10 @@ class IRGenerator:
         # variable and lists
         self.trash:Variable
         self.current_object: Variable
+        # Cached object_address[current_object], kept in sync wherever
+        # current_object is assigned, so implicit field access is a single
+        # list lookup instead of two.
+        self.current_address: Variable
         self.return_value: Variable
         self.object_address: ListInfo
         self.object_clstype: ListInfo
@@ -251,6 +259,10 @@ class IRGenerator:
             function: self._called_functions_in_stmt(node.body) & functions.keys()
             for function, node in functions.items()
         }
+        self.call_graph = graph
+        self.leaf_functions = {
+            function for function, callees in graph.items() if not callees
+        }
         index = 0
         stack: list[symbol.FunctionSymbol] = []
         on_stack: set[symbol.FunctionSymbol] = set()
@@ -378,10 +390,12 @@ class IRGenerator:
         """特に変数"""
         self.trash = self.new_variable("__trash", True)
         self.current_object = self.new_variable("__CurrentObject__", True)
+        self.current_address = self.new_variable("__CurrentAddress__", True)
         self.return_value = self.new_variable("__ReturnValue__", True)
         self.sprite[self.sprite_pos].variables.extend([
             self.trash,
             self.current_object,
+            self.current_address,
             self.return_value,
         ])
         return
@@ -614,10 +628,12 @@ class IRGenerator:
         if "unwarp" in self.current_annotations:
             return []
         counter = self.new_cell("yield")
+        # The counter only ever increments by one and resets at 256, so a
+        # single equality test replaces the >= double comparison.
         return [
             Move(counter, Add(VariableExpr(counter), ImmExpr(Number(1)))),
             Branch(
-                Ge(VariableExpr(counter), ImmExpr(Number(256))),
+                Eq(VariableExpr(counter), ImmExpr(Number(256))),
                 Block([
                     Move(counter, ImmExpr(Number(0))),
                     BuiltinCall("Wait", [ImmExpr(Number(0))]),
@@ -625,6 +641,67 @@ class IRGenerator:
                 None,
             ),
         ]
+
+    def chunked_loop(
+        self,
+        index: Variable,
+        bound: Variable,
+        inner_body: list[Stmt],
+        chunk_end: Variable | None = None,
+    ) -> list[Stmt]:
+        """A counted loop split into 256-iteration chunks.
+
+        Warp loops must hand a frame back every 256 iterations.  Checking a
+        counter on every iteration costs more than the chunk bookkeeping
+        here: the inner loop runs up to 256 iterations with no yield check
+        at all, and Wait(0) runs once between chunks.  The bound is the
+        caller's already-captured variable, and the index variable is
+        re-read by both loop conditions, so a body that assigns the loop
+        variable behaves as it did with the plain while form.
+        """
+        if "unwarp" in self.current_annotations:
+            return [While(Lt(VariableExpr(index), VariableExpr(bound)), Block(inner_body))]
+        if chunk_end is None:
+            chunk_end = self.new_cell("chunk_end")
+        return [
+            While(
+                Lt(VariableExpr(index), VariableExpr(bound)),
+                Block([
+                    Branch(
+                        Lt(
+                            Add(VariableExpr(index), ImmExpr(Number(256))),
+                            VariableExpr(bound),
+                        ),
+                        Block([Move(
+                            chunk_end,
+                            Add(VariableExpr(index), ImmExpr(Number(256))),
+                        )]),
+                        Block([Move(chunk_end, VariableExpr(bound))]),
+                    ),
+                    While(
+                        Lt(VariableExpr(index), VariableExpr(chunk_end)),
+                        Block(inner_body),
+                    ),
+                    Branch(
+                        Lt(VariableExpr(index), VariableExpr(bound)),
+                        Block([BuiltinCall("Wait", [ImmExpr(Number(0))])]),
+                        None,
+                    ),
+                ]),
+            )
+        ]
+
+    def stored_value(self, value: Expr, tp: type.Type | None) -> Expr:
+        """Normalize a boolean being stored into a scalar cell to 1/0.
+
+        Scratch comparisons produce true/false while literals and defaults
+        are 1/0.  Storing ``(bool) + 0`` at every typed boolean storage
+        point keeps one representation, so reading a boolean back is a
+        single ``== 1`` test instead of checking both spellings.
+        """
+        if isinstance(tp, type.BooleanType) and isinstance(value, BoolExpr):
+            return Add(value, ImmExpr(Number(0)))
+        return value
 
     def visit_stmt(self, node:stmt.Stmt) -> list[Stmt]:
         """Stmtを返すvisiter"""
@@ -650,25 +727,23 @@ class IRGenerator:
                         end = self.visit_expr(node.left.end)
                         index = self.get_temp()
                         bound = self.get_temp()
-                        body = Block([
-                            *self.yield_check(),
-                            ListPush(storage, VariableExpr(index)),
-                            Move(index, Add(VariableExpr(index), ImmExpr(Number(1)))),
-                        ])
                         return [
                             *initial,
                             *start.stmt,
                             *end.stmt,
                             Move(index, start.exp),
                             Move(bound, end.exp),
-                            While(Lt(VariableExpr(index), VariableExpr(bound)), body),
+                            *self.chunked_loop(index, bound, [
+                                ListPush(storage, VariableExpr(index)),
+                                Move(index, Add(VariableExpr(index), ImmExpr(Number(1)))),
+                            ]),
                         ]
                     if node.left is not None:
                         return [*initial, *self.copy_list_from_expr(node.left, storage)]
                     return initial
                 if node.left:
                     left = self.visit_expr(node.left)
-                    return [*left.stmt, Move(storage, left.exp)]
+                    return [*left.stmt, Move(storage, self.stored_value(left.exp, node.tp))]
                 if not node.tp:
                     raise ValueError("unresolved variable declaration")
                 dv = self.default_value(node.tp)
@@ -684,11 +759,23 @@ class IRGenerator:
                     left = self.visit_expr(node.expr, discard_result=True)
                     return left.stmt
                 left = self.visit_expr(node.expr)
-                return [*left.stmt, Move(self.trash, left.exp)] # ごみに捨てる。
+                # The value is discarded; expression trees are pure reporters
+                # (calls are materialized in preceding statements), so no
+                # store to a trash cell is needed.
+                return left.stmt
 
             case stmt.ReturnStmt():
                 value = self.visit_expr(node.expr)
-                return [*value.stmt, Move(self.return_value, value.exp), Return(VariableExpr(self.return_value))]
+                return_type = None
+                if self.current_function_symbol is not None:
+                    function_type = self.ctx.func_type.get(self.current_function_symbol)
+                    if function_type is not None:
+                        return_type = function_type.ret
+                return [
+                    *value.stmt,
+                    Move(self.return_value, self.stored_value(value.exp, return_type)),
+                    Return(VariableExpr(self.return_value)),
+                ]
 
             # 制御構文系
             case stmt.Ifstmt():
@@ -718,19 +805,20 @@ class IRGenerator:
                     start = self.visit_expr(node.iterator.start)
                     end = self.visit_expr(node.iterator.end)
                     bound = self.get_temp()
+                    # Created before the body so a recursive call inside it
+                    # saves this cell in its frame like other live variables.
+                    chunk_end = self.new_cell("chunk_end")
                     with self.reserve_temps():
                         body = self.visit_stmt_entry(node.loop)
-                    body.instr = [
-                        *self.yield_check(),
-                        *body.instr,
-                        Move(element, Add(VariableExpr(element), ImmExpr(Number(1)))),
-                    ]
                     return [
                         *start.stmt,
                         *end.stmt,
                         Move(element, start.exp),
                         Move(bound, end.exp),
-                        While(Lt(VariableExpr(element), VariableExpr(bound)), body),
+                        *self.chunked_loop(element, bound, [
+                            *body.instr,
+                            Move(element, Add(VariableExpr(element), ImmExpr(Number(1)))),
+                        ], chunk_end),
                     ]
                 # The iteration bound is captured before the first iteration;
                 # appending to the list in the body therefore cannot extend
@@ -757,19 +845,18 @@ class IRGenerator:
                     self.sprite[self.sprite_pos].variables.append(element)
                 index = self.get_temp()
                 bound = self.get_temp()
+                chunk_end = self.new_cell("chunk_end")
                 with self.reserve_temps():
                     body = self.visit_stmt_entry(node.loop)
-                body.instr = [
-                    *self.yield_check(),
-                    Move(element, ListGet(list_id, VariableExpr(index))),
-                    *body.instr,
-                    Move(index, Add(VariableExpr(index), ImmExpr(Number(1)))),
-                ]
                 return [
                     *preceding,
                     Move(index, ImmExpr(Number(0))),
                     Move(bound, ListLength(list_id)),
-                    While(Lt(VariableExpr(index), VariableExpr(bound)), body),
+                    *self.chunked_loop(index, bound, [
+                        Move(element, ListGet(list_id, VariableExpr(index))),
+                        *body.instr,
+                        Move(index, Add(VariableExpr(index), ImmExpr(Number(1)))),
+                    ], chunk_end),
                 ]
 
             # 外部操作・保存系
@@ -827,6 +914,11 @@ class IRGenerator:
         """
         if isinstance(result.exp, BoolExpr):
             return result
+        if isinstance(result.exp, ImmExpr) and isinstance(result.exp.value, Number):
+            return Expr_Result(
+                Eq(ImmExpr(Number(1)), ImmExpr(Number(1 if result.exp.value.value else 0))),
+                result.stmt,
+            )
         if isinstance(result.exp, VariableExpr):
             return Expr_Result(Truthy(result.exp), result.stmt)
         cell = self.get_temp()
@@ -926,6 +1018,13 @@ class IRGenerator:
         if len(values) != arity:
             raise ValueError(f"list.{method} requires {arity} argument(s)")
 
+        # A boolean stored in a list is normalized to 1/0 like any other
+        # boolean cell, and lookups compare against the same form.
+        if method in {"push", "contains", "indexOf"} and isinstance(values[0], BoolExpr):
+            values = [Add(values[0], ImmExpr(Number(0))), *values[1:]]
+        if method == "insert" and isinstance(values[1], BoolExpr):
+            values = [values[0], Add(values[1], ImmExpr(Number(0)))]
+
         def statements_for(list_id: ListInfo, result: Variable | None) -> list[Stmt]:
             last = Sub(ListLength(list_id), ImmExpr(Number(1)))
             match method:
@@ -994,22 +1093,40 @@ class IRGenerator:
             case expr.BinaryExpr():
                 left = self.visit_expr(node.left)
                 right = self.visit_expr(node.right)
+                statements = [*left.stmt, *right.stmt]
                 match (node.op):
                     case expr.BinaryKind.PLUS:
                         value = self.fold_numbers(left.exp, right.exp, lambda a, b: a + b)
-                        return Expr_Result(value or Add(left.exp, right.exp), [*left.stmt, *right.stmt])
+                        if value is None and self._is_number_imm(right.exp, 0):
+                            return Expr_Result(left.exp, statements)
+                        if value is None and self._is_number_imm(left.exp, 0):
+                            return Expr_Result(right.exp, statements)
+                        return Expr_Result(value or Add(left.exp, right.exp), statements)
                     case expr.BinaryKind.MINUS:
                         value = self.fold_numbers(left.exp, right.exp, lambda a, b: a - b)
-                        return Expr_Result(value or Sub(left.exp, right.exp), [*left.stmt, *right.stmt])
+                        if value is None and self._is_number_imm(right.exp, 0):
+                            return Expr_Result(left.exp, statements)
+                        return Expr_Result(value or Sub(left.exp, right.exp), statements)
                     case expr.BinaryKind.MULT:
                         value = self.fold_numbers(left.exp, right.exp, lambda a, b: a * b)
-                        return Expr_Result(value or Mul(left.exp, right.exp), [*left.stmt, *right.stmt])
+                        if value is None and self._is_number_imm(right.exp, 1):
+                            return Expr_Result(left.exp, statements)
+                        if value is None and self._is_number_imm(left.exp, 1):
+                            return Expr_Result(right.exp, statements)
+                        if value is None and (
+                            (self._is_number_imm(right.exp, 0) and self._is_pure(left.exp))
+                            or (self._is_number_imm(left.exp, 0) and self._is_pure(right.exp))
+                        ):
+                            return Expr_Result(ImmExpr(Number(0)), statements)
+                        return Expr_Result(value or Mul(left.exp, right.exp), statements)
                     case expr.BinaryKind.DIV:
                         value = self.fold_numbers(left.exp, right.exp, lambda a, b: a / b if b else None)
-                        return Expr_Result(value or Div(left.exp, right.exp), [*left.stmt, *right.stmt])
+                        if value is None and self._is_number_imm(right.exp, 1):
+                            return Expr_Result(left.exp, statements)
+                        return Expr_Result(value or Div(left.exp, right.exp), statements)
                     case expr.BinaryKind.MOD:
                         value = self.fold_numbers(left.exp, right.exp, lambda a, b: a % b if b else None)
-                        return Expr_Result(value or Mod(left.exp, right.exp), [*left.stmt, *right.stmt])
+                        return Expr_Result(value or Mod(left.exp, right.exp), statements)
                     case expr.BinaryKind.LOGIC_AND:
                         left = self.as_bool(left)
                         right = self.as_bool(right)
@@ -1031,6 +1148,9 @@ class IRGenerator:
                     expr.LogicKind.GT: Gt,
                     expr.LogicKind.GE: Ge,
                 }
+                folded = self._fold_comparison(node.op, left.exp, right.exp)
+                if folded is not None:
+                    return Expr_Result(folded, [*left.stmt, *right.stmt])
                 return Expr_Result(
                     comparisons[node.op](left.exp, right.exp),
                     [*left.stmt, *right.stmt],
@@ -1058,7 +1178,7 @@ class IRGenerator:
                     if not isinstance(field, ListInfo):
                         raise TypeError("object field storage must be a Scratch list")
                     return Expr_Result(
-                        ListGet(field, ListGet(self.object_address, VariableExpr(self.current_object)))
+                        ListGet(field, VariableExpr(self.current_address))
                     )
                 storage = self.get_val_list(node.sym)
                 if not isinstance(storage, Variable):
@@ -1084,14 +1204,15 @@ class IRGenerator:
                     if isinstance(node.call.sym, symbol.FunctionSymbol):
                         transfers = self.list_argument_transfers(node.call.sym, node.args, values)
                         return self.emit_call(
-                            self.get_function(node.call.sym), values, preceding,
+                            self.get_function(node.call.sym),
+                            self._normalize_call_arguments(node.call.sym, values), preceding,
                             list_transfers=transfers, capture_result=not discard_result,
                         )
                     if isinstance(node.call.sym, symbol.MethodSymbol):
                         transfers = self.list_argument_transfers(node.call.sym.fnc, node.args, values)
                         return self.emit_call(
                             self.get_function(node.call.sym.fnc),
-                            values,
+                            self._normalize_call_arguments(node.call.sym.fnc, values),
                             preceding,
                             VariableExpr(self.current_object),
                             transfers,
@@ -1104,7 +1225,7 @@ class IRGenerator:
                     target_sprite = self.sprite_positions[node.call.expr.sym]
                     return self.emit_call(
                         self.get_function(node.call.member.sym, target_sprite),
-                        values,
+                        self._normalize_call_arguments(node.call.member.sym, values),
                         preceding,
                         capture_result=not discard_result,
                     )
@@ -1118,7 +1239,7 @@ class IRGenerator:
                     transfers = self.list_argument_transfers(node.call.member.sym.fnc, node.args, values)
                     return self.emit_call(
                         self.get_function(node.call.member.sym.fnc),
-                        values,
+                        self._normalize_call_arguments(node.call.member.sym.fnc, values),
                         [*receiver.stmt, *preceding],
                         receiver.exp,
                         transfers,
@@ -1154,10 +1275,14 @@ class IRGenerator:
             case expr.MemberExpr():
                 if not isinstance(node.member.sym, symbol.MemberSymbol):
                     raise NotImplementedError("only object fields are implemented")
-                object_id = self.visit_expr(node.expr)
                 field = self.get_val_list(node.member.sym)
                 if not isinstance(field, ListInfo):
                     raise TypeError("object field storage must be a Scratch list")
+                if isinstance(node.expr, expr.ThisExpr):
+                    return Expr_Result(
+                        ListGet(field, VariableExpr(self.current_address))
+                    )
+                object_id = self.visit_expr(node.expr)
                 return Expr_Result(
                     ListGet(field, ListGet(self.object_address, object_id.exp)),
                     object_id.stmt,
@@ -1165,10 +1290,7 @@ class IRGenerator:
             
             # リテラル系 (Literal)
             case expr.BoolLiteral():
-                return Expr_Result(Eq(
-                    ImmExpr(Number(1)),
-                    ImmExpr(Number(1 if node.is_true else 0)),
-                ))
+                return Expr_Result(ImmExpr(Number(1 if node.is_true else 0)))
             case expr.ThisExpr():
                 return Expr_Result(VariableExpr(self.current_object))
             case expr.IntLiteral():
@@ -1216,6 +1338,59 @@ class IRGenerator:
             case _:
                 raise ValueError(f"Unknown expression node: {_type(node).__name__}")
 
+    def _is_number_imm(self, value: Expr, expected: float) -> bool:
+        return (
+            isinstance(value, ImmExpr)
+            and isinstance(value.value, Number)
+            and value.value.value == expected
+        )
+
+    def _is_pure(self, value: Expr) -> bool:
+        """Whether dropping this reporter tree loses no observable effect.
+
+        Calls are materialized into preceding statements, so only native
+        reporters such as Random or Timer make a tree impure.
+        """
+        if isinstance(value, (BuiltinExpr, BuiltinBoolExpr)):
+            return False
+        for attribute in ("left", "right", "value", "index"):
+            child = getattr(value, attribute, None)
+            if isinstance(child, Expr) and not self._is_pure(child):
+                return False
+        return True
+
+    def _fold_comparison(
+        self, op: expr.LogicKind, left: Expr, right: Expr
+    ) -> ImmExpr | None:
+        if not (isinstance(left, ImmExpr) and isinstance(right, ImmExpr)):
+            return None
+        a, b = left.value, right.value
+        if isinstance(a, Number) and isinstance(b, Number):
+            x, y = a.value, b.value
+        elif isinstance(a, String) and isinstance(b, String):
+            if op not in (expr.LogicKind.EQ, expr.LogicKind.NE):
+                return None
+            x, y = a.value, b.value
+        else:
+            return None
+        result = {
+            expr.LogicKind.EQ: x == y,
+            expr.LogicKind.NE: x != y,
+            expr.LogicKind.LT: x < y,
+            expr.LogicKind.LE: x <= y,
+            expr.LogicKind.GT: x > y,
+            expr.LogicKind.GE: x >= y,
+        }[op]
+        return ImmExpr(Number(1 if result else 0))
+
+    def _normalize_call_arguments(
+        self, callee: symbol.FunctionSymbol, values: list[Expr]
+    ) -> list[Expr]:
+        return [
+            self.stored_value(value, self.ctx.args_type.get(parameter))
+            for parameter, value in zip(callee.parms, values)
+        ] + values[len(callee.parms):]
+
     def fold_numbers(self, left: Expr, right: Expr, operation) -> ImmExpr | None:
         if not (
             isinstance(left, ImmExpr) and isinstance(left.value, Number)
@@ -1234,28 +1409,62 @@ class IRGenerator:
         list_transfers: list[tuple[ListInfo | None, ListInfo, Expr, list[Stmt]]] | None = None,
         capture_result: bool = True,
     ) -> Expr_Result:
-        """Emit a call frame and materialize its result in a temporary.
+        """Emit a call and materialize its result in a temporary.
 
-        The return stack stores pairs: the caller's current object followed by
-        the caller's return-value cell.  The pair is restored in reverse order
-        after the callee has produced its result.
+        Two calling conventions:
+
+        * Light calls -- the callee cannot re-enter the caller (they are
+          not in the same recursive component), which covers auto-detected
+          leaf functions, @leaf/@inline functions, and ordinary calls.
+          Every call site restores current_object/current_address, so a
+          callee always returns with the object it was entered with; the
+          caller therefore only saves those two cells, in dedicated
+          variables, when the receiver actually changes the object.  The
+          return-value cell needs no saving either: the result is copied
+          out immediately, and a caller only writes the cell again at its
+          own return statement.
+        * Frame calls -- caller and callee are in the same recursive
+          component, so this call site can be re-entered while suspended.
+          Scalar variables are saved on the Frame stack, and the object
+          cells on the return stack when the receiver changes them.
         """
         result = self.get_temp() if capture_result else None
-        is_leaf = "leaf" in callee.annotations
+        callee_symbol = self.function_symbols.get(callee)
+        recursive = self._requires_call_frame(callee)
+        light = (
+            not recursive
+            or "leaf" in callee.annotations
+            or callee_symbol in self.leaf_functions
+        )
         # ListGet/ListDelete take zero-based IR indices.  The last Scratch
         # item is therefore length - 1, not length (which would be lowered to
         # Scratch's out-of-range length + 1).
         top = lambda: Sub(ListLength(self.return_stack), ImmExpr(Number(1)))
         target = receiver or VariableExpr(self.current_object)
-        # Scratch variables are sprite-wide.  Save the caller's scalar locals
-        # and temporaries so recursive/re-entrant calls cannot overwrite them.
-        protected = {id(self.trash), id(self.current_object), id(self.return_value)}
-        if result is not None:
-            protected.add(id(result))
-        frame_variables = [
-            variable for variable in self.sprite[self.sprite_pos].variables
-            if id(variable) not in protected
-        ] if self._requires_call_frame(callee) else []
+        changes_object = (
+            receiver is not None
+            and not (isinstance(receiver, VariableExpr) and receiver.value is self.current_object)
+        )
+        # Materialize a non-trivial receiver once: it is read for both the
+        # object cell and the address cache.
+        target_setup: list[Stmt] = []
+        if changes_object and not isinstance(target, (VariableExpr, ImmExpr)):
+            target_cell = self.new_cell("receiver")
+            target_setup = [Move(target_cell, target)]
+            target = VariableExpr(target_cell)
+        set_object: list[Stmt] = []
+        if changes_object:
+            set_object = [
+                Move(self.current_object, target),
+                Move(
+                    self.current_address,
+                    ListGet(self.object_address, target),
+                ),
+            ]
+        capture: list[Stmt] = (
+            [Move(result, VariableExpr(self.return_value))]
+            if result is not None else []
+        )
         list_transfers = list_transfers or []
         copy_in: list[Stmt] = []
         copy_out: list[Stmt] = []
@@ -1285,35 +1494,50 @@ class IRGenerator:
                         destination, candidate
                     ),
                 ))
-        changes_object = (
-            receiver is not None
-            and not (isinstance(receiver, VariableExpr) and receiver.value is self.current_object)
-        )
-        if is_leaf:
-            saved_object = self.get_temp() if changes_object else None
+        if light:
+            saved_object = self.new_cell("saved_object") if changes_object else None
+            saved_address = self.new_cell("saved_address") if changes_object else None
             instructions: list[Stmt] = [
                 *preceding,
                 *copy_in,
+                *target_setup,
                 *([Move(saved_object, VariableExpr(self.current_object))] if saved_object else []),
-                *([Move(self.current_object, target)] if changes_object else []),
+                *([Move(saved_address, VariableExpr(self.current_address))] if saved_address else []),
+                *set_object,
                 Call(callee, params),
-                *([Move(result, VariableExpr(self.return_value))] if result is not None else []),
+                *capture,
                 *([Move(self.current_object, VariableExpr(saved_object))] if saved_object else []),
+                *([Move(self.current_address, VariableExpr(saved_address))] if saved_address else []),
                 *copy_out,
             ]
             return Expr_Result(
                 VariableExpr(result) if result is not None else ImmExpr(Number(0)),
                 instructions,
             )
-        instructions: list[Stmt] = [
+        # Scratch variables are sprite-wide.  Save the caller's scalar
+        # variables so recursive/re-entrant calls cannot overwrite them.
+        protected = {
+            id(self.trash),
+            id(self.current_object),
+            id(self.current_address),
+            id(self.return_value),
+        }
+        if result is not None:
+            protected.add(id(result))
+        frame_variables = [
+            variable for variable in self.sprite[self.sprite_pos].variables
+            if id(variable) not in protected
+        ]
+        instructions = [
             *preceding,
             *copy_in,
+            *target_setup,
             *[ListPush(self.Frame, VariableExpr(variable)) for variable in frame_variables],
-            ListPush(self.return_stack, VariableExpr(self.current_object)),
-            ListPush(self.return_stack, VariableExpr(self.return_value)),
-            Move(self.current_object, target),
+            *([ListPush(self.return_stack, VariableExpr(self.current_object))] if changes_object else []),
+            *([ListPush(self.return_stack, VariableExpr(self.current_address))] if changes_object else []),
+            *set_object,
             Call(callee, params),
-            *([Move(result, VariableExpr(self.return_value))] if result is not None else []),
+            *capture,
             *[
                 instruction
                 for variable in reversed(frame_variables)
@@ -1328,10 +1552,12 @@ class IRGenerator:
                     ),
                 )
             ],
-            Move(self.return_value, ListGet(self.return_stack, top())),
-            ListDelete(self.return_stack, top()),
-            Move(self.current_object, ListGet(self.return_stack, top())),
-            ListDelete(self.return_stack, top()),
+            *([
+                Move(self.current_address, ListGet(self.return_stack, top())),
+                ListDelete(self.return_stack, top()),
+                Move(self.current_object, ListGet(self.return_stack, top())),
+                ListDelete(self.return_stack, top()),
+            ] if changes_object else []),
             *copy_out,
         ]
         return Expr_Result(
@@ -1376,15 +1602,17 @@ class IRGenerator:
 
     def copy_list(self, source: ListInfo, destination: ListInfo) -> list[Stmt]:
         index = self.get_temp()
-        body = Block([
-            *self.yield_check(),
-            ListPush(destination, ListGet(source, VariableExpr(index))),
-            Move(index, Add(VariableExpr(index), ImmExpr(Number(1)))),
-        ])
+        bound = self.new_cell("copy_bound")
+        # The bound is captured after the reset, so copying a list onto
+        # itself still copies nothing, as the length-checking form did.
         return [
             ListReset(destination),
             Move(index, ImmExpr(Number(0))),
-            While(Lt(VariableExpr(index), ListLength(source)), body),
+            Move(bound, ListLength(source)),
+            *self.chunked_loop(index, bound, [
+                ListPush(destination, ListGet(source, VariableExpr(index))),
+                Move(index, Add(VariableExpr(index), ImmExpr(Number(1)))),
+            ]),
         ]
 
     def _left_type(self, node: expr.Expr) -> type.Type | None:
@@ -1435,13 +1663,11 @@ class IRGenerator:
                     field = self.get_val_list(node.left.sym)
                     if not isinstance(field, ListInfo):
                         raise TypeError("object field storage must be a Scratch list")
-                    address = ListGet(
-                        self.object_address, VariableExpr(self.current_object)
-                    )
+                    address = VariableExpr(self.current_address)
                     right = self.visit_expr(node.right)
                     value = (
                         self._compound_value(node, ListGet(field, address), right.exp)
-                        if compound else right.exp
+                        if compound else self.stored_value(right.exp, self._left_type(node.left))
                     )
                     return Expr_Result(
                         value,
@@ -1453,7 +1679,7 @@ class IRGenerator:
                 right = self.visit_expr(node.right)
                 value = (
                     self._compound_value(node, VariableExpr(target), right.exp)
-                    if compound else right.exp
+                    if compound else self.stored_value(right.exp, self._left_type(node.left))
                 )
                 return Expr_Result(value, [*right.stmt, Move(target, value)])
             case expr.IndexExpr():
@@ -1461,24 +1687,37 @@ class IRGenerator:
             case expr.MemberExpr():
                 if not isinstance(node.left.member.sym, symbol.MemberSymbol):
                     raise NotImplementedError("only object field assignment is implemented")
-                object_id = self.visit_expr(node.left.expr)
-                # Materialize the receiver so a compound assignment does not
-                # evaluate it twice.
-                receiver = self.new_cell("receiver")
                 field = self.get_val_list(node.left.member.sym)
                 if not isinstance(field, ListInfo):
                     raise TypeError("object field storage must be a Scratch list")
-                address = ListGet(self.object_address, VariableExpr(receiver))
+                if isinstance(node.left.expr, expr.ThisExpr):
+                    right = self.visit_expr(node.right)
+                    address = VariableExpr(self.current_address)
+                    value = (
+                        self._compound_value(node, ListGet(field, address), right.exp)
+                        if compound else self.stored_value(right.exp, self._left_type(node.left))
+                    )
+                    return Expr_Result(
+                        value,
+                        [*right.stmt, ListSet(field, address, value)],
+                    )
+                object_id = self.visit_expr(node.left.expr)
+                # Materialize the receiver and its address so neither is
+                # looked up twice by a compound assignment.
+                receiver = self.new_cell("receiver")
+                address_cell = self.new_cell("address")
+                address = VariableExpr(address_cell)
                 right = self.visit_expr(node.right)
                 value = (
                     self._compound_value(node, ListGet(field, address), right.exp)
-                    if compound else right.exp
+                    if compound else self.stored_value(right.exp, self._left_type(node.left))
                 )
                 return Expr_Result(
                     value,
                     [
                         *object_id.stmt,
                         Move(receiver, object_id.exp),
+                        Move(address_cell, ListGet(self.object_address, VariableExpr(receiver))),
                         *right.stmt,
                         ListSet(field, address, value),
                     ],
@@ -1499,7 +1738,7 @@ class IRGenerator:
                 self._compound_value(
                     node, ListGet(concrete, VariableExpr(index_cell)), right.exp
                 )
-                if compound else right.exp
+                if compound else self.stored_value(right.exp, self._left_type(node.left))
             )
             return Expr_Result(
                 value,
@@ -1514,7 +1753,7 @@ class IRGenerator:
             current = ListGet(candidate, VariableExpr(index_cell))
             value = (
                 self._compound_value(node, current, right.exp)
-                if compound else right.exp
+                if compound else self.stored_value(right.exp, self._left_type(node.left))
             )
             branches.append(Branch(
                 Eq(handle.exp, ImmExpr(Number(number))),

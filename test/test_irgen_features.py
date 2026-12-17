@@ -61,8 +61,10 @@ class IRGeneratorFeatureTests(unittest.TestCase):
         returned = instructions[-1]
         self.assertIsInstance(returned, Return)
         self.assertTrue(any(isinstance(item, Call) for item in instructions))
-        self.assertGreaterEqual(sum(isinstance(item, ListPush) for item in instructions), 2)
-        self.assertGreaterEqual(sum(isinstance(item, ListDelete) for item in instructions), 2)
+        # increment calls no user function, so it is auto-detected as a
+        # leaf and the call needs no return-stack frame at all.
+        self.assertEqual(sum(isinstance(item, ListPush) for item in instructions), 0)
+        self.assertEqual(sum(isinstance(item, ListDelete) for item in instructions), 0)
 
     def test_later_sprite_function_can_be_called(self):
         module = build("""
@@ -99,7 +101,7 @@ class IRGeneratorFeatureTests(unittest.TestCase):
         self.assertIsInstance(instructions[-2], Move)
         self.assertIsInstance(instructions[-2].value, ListGet)
 
-    def test_object_handles_and_return_stack_use_zero_based_ir_indices(self):
+    def test_object_handles_use_zero_based_ir_indices_and_leaf_calls_skip_the_return_stack(self):
         module = build("""
             class Box {
                 let value: int;
@@ -122,17 +124,19 @@ class IRGeneratorFeatureTests(unittest.TestCase):
         )
         self.assertIsInstance(object_id.value, ListLength)
 
+        # Box.get calls no user function (auto-leaf), so the method call
+        # saves the object cells in variables instead of the return stack.
         return_stack_reads = [
             instruction for instruction in main
             if isinstance(instruction, Move)
             and isinstance(instruction.value, ListGet)
             and instruction.value.list_id.list_name.endswith("__ReturnStack__")
         ]
-        self.assertTrue(return_stack_reads)
-        self.assertTrue(all(
-            isinstance(instruction.value.index, Sub)
-            and instruction.value.index.right.value.value == 1
-            for instruction in return_stack_reads
+        self.assertFalse(return_stack_reads)
+        self.assertTrue(any(
+            isinstance(instruction, Move)
+            and instruction.result.name.endswith("__CurrentAddress__")
+            for instruction in main
         ))
 
     def test_method_call_sets_current_object_and_uses_member_storage(self):
