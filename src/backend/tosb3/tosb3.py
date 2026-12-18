@@ -72,7 +72,6 @@ class SB3Emitter:
         self.current_sprite: Sprite | None = None
         self.current_sprite_index: int | None = None
         self.current_return_value: Variable | None = None
-        self.current_object: Variable | None = None
         self.current_return_stack: ListInfo | None = None
         self.return_flag_id: str | None = None
         self.return_flag_stack_id: str | None = None
@@ -87,6 +86,8 @@ class SB3Emitter:
                 self.function_owner[function] = sprite_index
 
         self.live_functions = self.find_live_functions()
+        self.cross_sprite_functions = self.find_cross_sprite_functions()
+        self.inline_functions = self.decide_inline_functions()
         self.propagate_temp_copies()
         self.remove_dead_literal_assignments()
         self.cyclic_functions = self.find_cyclic_functions()
@@ -102,7 +103,6 @@ class SB3Emitter:
             for index, sprite in enumerate(self.sprites)
             if any(function in self.functions_requiring_return_flag for function in sprite.func)
         }
-        self.cross_sprite_functions = self.find_cross_sprite_functions()
 
         max_args = 0
         for sprite_index, sprite in enumerate(self.sprites):
@@ -202,8 +202,32 @@ class SB3Emitter:
                     pending.append(callee)
         return live
 
+    def _is_pure_expr(self, value: Any) -> bool:
+        """Whether dropping this reporter tree loses no observable effect."""
+        impure_builtins = {
+            "Random", "Timer", "MouseX", "MouseY", "KeyPressed", "MousePressed",
+        }
+        if isinstance(value, (BuiltinExpr, BuiltinBoolExpr)):
+            if value.name in impure_builtins:
+                return False
+            return all(self._is_pure_expr(param) for param in value.params)
+        if is_dataclass(value):
+            return all(
+                self._is_pure_expr(getattr(value, field.name))
+                for field in fields(value)
+                if not isinstance(getattr(value, field.name), (Function, Sprite, Module))
+            )
+        if isinstance(value, list):
+            return all(self._is_pure_expr(item) for item in value)
+        return True
+
     def remove_dead_literal_assignments(self) -> None:
-        """Drop stores to variables that are never read and have no effects."""
+        """Drop stores to variables that are never read and have no effects.
+
+        Covers literal and pure-expression stores, plus self-moves.  The
+        return-value cell is exempt when cross-sprite handlers exist,
+        because the handler copies it outside the IR read set.
+        """
         reads: set[int] = set()
 
         def read_expr(value: Any) -> None:
@@ -242,10 +266,19 @@ class SB3Emitter:
                     if instruction.false_label is not None: prune(instruction.false_label)
                 elif isinstance(instruction, While):
                     prune(instruction.body)
-                if (
-                    isinstance(instruction, Move)
-                    and id(instruction.result) not in reads
-                    and isinstance(instruction.value, ImmExpr)
+                if isinstance(instruction, Move) and (
+                    (
+                        isinstance(instruction.value, VariableExpr)
+                        and instruction.value.value is instruction.result
+                    )
+                    or (
+                        id(instruction.result) not in reads
+                        and self._is_pure_expr(instruction.value)
+                        and not (
+                            self.cross_sprite_functions
+                            and instruction.result.name.endswith("__ReturnValue__")
+                        )
+                    )
                 ):
                     continue
                 kept.append(instruction)
@@ -668,40 +701,174 @@ class SB3Emitter:
     def procedure_call(self, call: Call, parent: str | None) -> str:
         return self.procedure_call_inputs(call.callee, [self.expr(value) for value in call.params], parent)
 
-    def can_inline(self, function: Function) -> bool:
-        """Inline only straight-line, terminal-return functions safely.
-
-        A body that calls another @inline function is not expanded: mutual
-        or self recursion through @inline would otherwise expand forever
-        in the emitter.  Such calls fall back to a normal procedure call.
-        """
-        return (
-            "inline" in function.annotations
-            and self.function_owner[function] == self.current_sprite_index
-            and bool(function.instr.instr)
-            and isinstance(function.instr.instr[-1], Return)
-            and not any(isinstance(statement, (Branch, While)) for statement in function.instr.instr)
-            and not any(
-                "inline" in callee.annotations
-                for callee in self._called_functions(function.instr)
-            )
+    def _inlineable_body(self, function: Function) -> bool:
+        """Straight-line bodies only: no branches, loops, or early return."""
+        return not any(
+            isinstance(statement, (Branch, While))
+            for statement in function.instr.instr
         )
 
-    def inline_call(self, call: Call, parent: str | None) -> str:
-        """Expand a compact @inline function at its call site."""
+    def decide_inline_functions(self) -> set[Function]:
+        """Functions to expand at call sites, @inline or automatically.
+
+        Automatic inlining only fires when it provably reduces the block
+        count: a single call site in the owning sprite, a straight-line
+        body, and at most two parameters (definition + prototype + call
+        is three blocks; each parameter costs one store when expanded).
+        @unwarp functions are excluded because expanding them into a
+        warp caller would drop their per-call frame yield.
+
+        ``fully_inlined_functions`` additionally have every call site in
+        the owning sprite, so their definition is not emitted at all.
+        """
+        sites: dict[Function, list[int]] = {}
+        for sprite_index, sprite in enumerate(self.sprites):
+            for function in sprite.func:
+                if function not in self.live_functions:
+                    continue
+                for callee in self._called_functions(function.instr):
+                    sites.setdefault(callee, []).append(sprite_index)
+            for callee in self._called_functions(sprite.init):
+                sites.setdefault(callee, []).append(sprite_index)
+        self.call_sites = sites
+        expandable: set[Function] = set()
+        for function in self.live_functions:
+            if function is self.module.entry_point:
+                continue
+            if function in self.cross_sprite_functions:
+                continue
+            if not self._inlineable_body(function):
+                continue
+            function_sites = sites.get(function, [])
+            if "inline" in function.annotations:
+                expandable.add(function)
+            elif (
+                len(function_sites) == 1
+                and function_sites[0] == self.function_owner[function]
+                and len(function.params) <= 2
+                and "unwarp" not in function.annotations
+            ):
+                expandable.add(function)
+        # Remove anything that can reach itself through expandable calls:
+        # mutual or self recursion through expansion would never terminate.
+        def reaches_self(start: Function) -> bool:
+            seen: set[Function] = set()
+            pending = [
+                callee for callee in self._called_functions(start.instr)
+                if callee in expandable
+            ]
+            while pending:
+                current = pending.pop()
+                if current is start:
+                    return True
+                if current in seen:
+                    continue
+                seen.add(current)
+                pending.extend(
+                    callee for callee in self._called_functions(current.instr)
+                    if callee in expandable
+                )
+            return False
+
+        expandable = {f for f in expandable if not reaches_self(f)}
+        self.fully_inlined_functions = {
+            function for function in expandable
+            if sites.get(function)
+            and all(
+                site == self.function_owner[function]
+                for site in sites[function]
+            )
+        }
+        entry = self.module.entry_point
+        self.entry_inlined = bool(
+            entry is not None
+            and "unwarp" in entry.annotations
+            and not entry.params
+            and entry not in self.cross_sprite_functions
+            and not sites.get(entry)
+        )
+        return expandable
+
+    def can_inline(self, function: Function) -> bool:
+        return (
+            function in self.inline_functions
+            and self.function_owner[function] == self.current_sprite_index
+        )
+
+    def inline_call(self, call: Call, parent: str | None) -> str | None:
+        """Expand a compact function at its call site.
+
+        A parameter bound to a variable or constant is substituted into
+        the body instead of stored, when nothing in the body can change
+        that variable's value first (no calls, no store to it).  This
+        keeps the parameter cell itself out of the generated project.
+        """
+        import copy
+
+        instructions = call.callee.instr.instr
+        if instructions and isinstance(instructions[-1], Return):
+            instructions = instructions[:-1]
+        # Deep-copy the body so substitution cannot mutate the shared IR,
+        # but keep Variable/ListInfo/Function identity: the emitter keys
+        # variable and list ids by object identity.
+        memo: dict[int, Any] = {}
+
+        def preserve(node: Any) -> None:
+            if isinstance(node, (Variable, ListInfo, Function)):
+                memo[id(node)] = node
+                return
+            if is_dataclass(node):
+                for field_info in fields(node):
+                    preserve(getattr(node, field_info.name))
+            elif isinstance(node, list):
+                for item in node:
+                    preserve(item)
+
+        preserve(instructions)
+        instructions = copy.deepcopy(instructions, memo)
+        body_has_call = bool(self._called_functions(Block(instructions)))
+        stored_variables = {
+            id(instruction.result)
+            for instruction in instructions
+            if isinstance(instruction, Move)
+        }
+        substitutions: dict[int, Expr] = {}
         first: str | None = None
         previous: str | None = None
         for parameter, value in zip(call.callee.params, call.params):
+            if isinstance(value, VariableExpr) and value.value is parameter:
+                continue
+            if isinstance(value, ImmExpr) or (
+                isinstance(value, VariableExpr)
+                and not body_has_call
+                and id(value.value) not in stored_variables
+            ):
+                substitutions[id(parameter)] = value
+                continue
             assignment = self.emit_statement(Move(parameter, value), parent)
-            assert assignment is not None
+            if assignment is None:
+                continue
             first, previous = self.link(first, previous, assignment)
-        body = self.emit_statements(call.callee.instr.instr[:-1], parent)
+        if substitutions:
+            def substitute(node: Any) -> Any:
+                if isinstance(node, VariableExpr) and id(node.value) in substitutions:
+                    return substitutions[id(node.value)]
+                if is_dataclass(node) and not isinstance(
+                    node, (Function, Sprite, Module)
+                ):
+                    for field_info in fields(node):
+                        setattr(
+                            node, field_info.name,
+                            substitute(getattr(node, field_info.name)),
+                        )
+                elif isinstance(node, list):
+                    return [substitute(item) for item in node]
+                return node
+
+            instructions = [substitute(instruction) for instruction in instructions]
+        body = self.emit_statements(instructions, parent)
         if body is not None:
             first, previous = self.link(first, previous, body)
-        if first is None:
-            # A zero-argument `return` function still has the Move that
-            # materializes its result, therefore this is defensive only.
-            raise RuntimeError("inline call produced no blocks")
         return first
 
     def procedure_call_inputs(self, callee: Function, values: list[str | list[Any]], parent: str | None, *, manage_return_flag: bool = True) -> str:
@@ -860,11 +1027,7 @@ class SB3Emitter:
         self.blocks[hat]["fields"] = {"BROADCAST_OPTION": [message, self.broadcast_ids[message]]}
         inputs = [self.global_reporter(f"__nc_cross_arg_{index}__") for index in range(len(function.params))]
         call = self.procedure_call_inputs(function, inputs, hat)
-        if (
-            self.current_return_value is None
-            or self.current_object is None
-            or self.current_return_stack is None
-        ):
+        if self.current_return_value is None or self.current_return_stack is None:
             raise RuntimeError("cross-sprite handler has no return value variable")
         copy_result = self.set_global(
             "__nc_cross_return_value__",
@@ -872,14 +1035,10 @@ class SB3Emitter:
             hat,
         )
         # The target may already have a suspended procedure which made the
-        # foreign call.  Re-entering it through a broadcast must therefore use
-        # the same two-cell frame convention as IRGen's normal calls.
+        # foreign call.  Re-entering it through a broadcast must therefore
+        # save the return-value cell (object identity travels in hidden
+        # arguments now, so there is no object cell to preserve).
         sequence = [
-            self.runtime_list_push(
-                self.current_return_stack,
-                self.variable_reporter(self.current_object),
-                hat,
-            ),
             self.runtime_list_push(
                 self.current_return_stack,
                 self.variable_reporter(self.current_return_value),
@@ -890,13 +1049,6 @@ class SB3Emitter:
             self.set_internal_variable(
                 self.current_return_value.name,
                 self.variable_id(self.current_return_value),
-                self.runtime_list_last(self.current_return_stack),
-                hat,
-            ),
-            self.runtime_list_pop(self.current_return_stack, hat),
-            self.set_internal_variable(
-                self.current_object.name,
-                self.variable_id(self.current_object),
                 self.runtime_list_last(self.current_return_stack),
                 hat,
             ),
@@ -1030,7 +1182,7 @@ class SB3Emitter:
             if self.function_owner[statement.callee] != self.current_sprite_index:
                 return self.cross_sprite_call(statement, parent)
             call = self.inline_call(statement, parent) if self.can_inline(statement.callee) else self.procedure_call(statement, parent)
-            if self.flattened:
+            if self.flattened and call is not None:
                 assert self.current_function is not None
                 caller_return = self.function_return_values[self.current_function]
                 callee_return = self.function_return_values[statement.callee]
@@ -1171,7 +1323,12 @@ class SB3Emitter:
         old_arguments = self.argument_variables
         self.current_function = function
         self.argument_variables = {id(parameter) for parameter in function.params}
-        first = self.emit_statements(function.instr.instr, definition)
+        instructions = function.instr.instr
+        if instructions and isinstance(instructions[-1], Return):
+            # A trailing return only sets the return flag; nothing runs
+            # after it, so the store is dead.
+            instructions = instructions[:-1]
+        first = self.emit_statements(instructions, definition)
         self.blocks[definition]["next"] = first
         self.current_function = old_function
         self.argument_variables = old_arguments
@@ -1189,10 +1346,6 @@ class SB3Emitter:
             (variable for variable in sprite.variables if variable.name.endswith("__ReturnValue__")),
             None,
         )
-        self.current_object = next(
-            (variable for variable in sprite.variables if variable.name.endswith("__CurrentObject__")),
-            None,
-        )
         self.current_return_stack = next(
             (list_info for list_info in sprite.lists if list_info.list_name.endswith("__ReturnStack__")),
             None,
@@ -1200,6 +1353,10 @@ class SB3Emitter:
         self.register_procedures(sprite)
         for function in sprite.func:
             if function not in self.live_functions:
+                continue
+            if function in self.fully_inlined_functions:
+                continue
+            if function is self.module.entry_point and self.entry_inlined:
                 continue
             self.emit_function(function)
         if not self.flattened:
@@ -1227,9 +1384,30 @@ class SB3Emitter:
                     "BROADCAST_OPTION": [message, self.broadcast_ids[message]]
                 }
                 sequence.append(broadcast)
-            sequence.append(self.procedure_call_inputs(
-                self.module.entry_point, [], hat, manage_return_flag=False
-            ))
+            if self.entry_inlined:
+                # An @unwarp main that nothing else calls runs directly in
+                # the flag script: same non-warp yielding, no definition,
+                # prototype, or call blocks.  A warp main stays a
+                # procedure so its loops keep warp speed.
+                entry = self.module.entry_point
+                old_function = self.current_function
+                old_arguments = self.argument_variables
+                self.current_function = entry
+                self.argument_variables = {
+                    id(parameter) for parameter in entry.params
+                }
+                instructions = entry.instr.instr
+                if instructions and isinstance(instructions[-1], Return):
+                    instructions = instructions[:-1]
+                body_first = self.emit_statements(instructions, hat)
+                self.current_function = old_function
+                self.argument_variables = old_arguments
+                if body_first is not None:
+                    sequence.append(body_first)
+            else:
+                sequence.append(self.procedure_call_inputs(
+                    self.module.entry_point, [], hat, manage_return_flag=False
+                ))
             first: str | None = None
             previous: str | None = None
             for block_id in sequence:
@@ -1268,14 +1446,13 @@ class SB3Emitter:
             },
             "lists": {
                 **{
-                    # Slot 0 of the object tables is the null object: its
-                    # address is 0, matching the initial current-object and
-                    # address-cache cells, and the first real object gets
-                    # handle 1 instead of colliding with null.
+                    # Slot 0 of the address table is the null object, so
+                    # the first real object gets handle 1 instead of
+                    # colliding with null (0).
                     self.list_id(list_info): [
                         list_info.list_name,
                         [0] if list_info.list_name.endswith(
-                            ("__Object_Address__", "__Object_Class__")
+                            "__Object_Address__"
                         ) else [],
                     ]
                     for list_info in sprite.lists

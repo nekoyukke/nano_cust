@@ -98,10 +98,14 @@ class IRGeneratorFeatureTests(unittest.TestCase):
         self.assertTrue(any(isinstance(item, ListSet) for item in instructions))
         returned = instructions[-1]
         self.assertIsInstance(returned, Return)
-        self.assertIsInstance(instructions[-2], Move)
-        self.assertIsInstance(instructions[-2].value, ListGet)
+        # main's result is unobservable, so the return-value store of the
+        # field read is dropped; the field list itself is still pushed to.
+        self.assertTrue(any(
+            isinstance(item, ListPush) and "__member__" in item.list_id.list_name
+            for item in instructions
+        ))
 
-    def test_object_handles_use_zero_based_ir_indices_and_leaf_calls_skip_the_return_stack(self):
+    def test_object_handles_start_at_one_and_method_calls_use_hidden_args(self):
         module = build("""
             class Box {
                 let value: int;
@@ -116,30 +120,32 @@ class IRGeneratorFeatureTests(unittest.TestCase):
         """)
         main = module.sprites[0].func[-1].instr.instr
 
-        object_id = next(
-            instruction for instruction in main
-            if isinstance(instruction, Move)
-            and isinstance(instruction.value, ListLength)
-            and instruction.value.list_id.list_name.endswith("__Object_Class__")
-        )
-        self.assertIsInstance(object_id.value, ListLength)
-
-        # Box.get calls no user function (auto-leaf), so the method call
-        # saves the object cells in variables instead of the return stack.
-        return_stack_reads = [
-            instruction for instruction in main
-            if isinstance(instruction, Move)
-            and isinstance(instruction.value, ListGet)
-            and instruction.value.list_id.list_name.endswith("__ReturnStack__")
-        ]
-        self.assertFalse(return_stack_reads)
-        self.assertTrue(any(
-            isinstance(instruction, Move)
-            and instruction.result.name.endswith("__CurrentAddress__")
-            for instruction in main
+        # Single class: the handle is the first field list's length + 1
+        # (0 is null), with no class/address/instance tables at all.
+        self.assertFalse(any(
+            item.list_name.endswith(("__Object_Class__", "__instances__"))
+            for item in module.sprites[0].lists
+        ))
+        self.assertFalse(any(
+            isinstance(item, ListPush)
+            and item.list_id.list_name.endswith("__Object_Address__")
+            for item in main
+        ))
+        # Box.get only needs the address, so it gets exactly one hidden
+        # parameter and the call passes the handle as that argument; no
+        # global current-object cell is saved, set, or restored.
+        get = module.sprites[0].func[0]
+        self.assertFalse(get.hidden_this)
+        self.assertTrue(get.hidden_addr)
+        call = next(item for item in main if isinstance(item, Call))
+        self.assertEqual(len(call.params), 1)
+        self.assertFalse(any(
+            isinstance(item, Move)
+            and item.result.name.endswith(("__CurrentObject__", "__CurrentAddress__"))
+            for item in main
         ))
 
-    def test_method_call_sets_current_object_and_uses_member_storage(self):
+    def test_method_call_passes_hidden_address_and_uses_member_storage(self):
         module = build("""
             class Box {
                 let value: int;
@@ -157,11 +163,16 @@ class IRGeneratorFeatureTests(unittest.TestCase):
 
         sprite = module.sprites[0]
         main_instructions = sprite.func[-1].instr.instr
-        self.assertTrue(any(
-            isinstance(item, Move) and item.result.name.endswith("__CurrentObject__")
-            for item in main_instructions
+        calls = [item for item in main_instructions if isinstance(item, Call)]
+        self.assertEqual(len(calls), 2)
+        # set(next, __addr__), get(__addr__): the hidden address is the
+        # trailing argument, and no current-object cell exists.
+        self.assertEqual(len(calls[0].params), 2)
+        self.assertEqual(len(calls[1].params), 1)
+        self.assertFalse(any(
+            variable.name.endswith(("__CurrentObject__", "__CurrentAddress__"))
+            for variable in sprite.variables
         ))
-        self.assertTrue(any(isinstance(item, Call) for item in main_instructions))
         self.assertTrue(any(isinstance(item, ListSet) for item in sprite.func[0].instr.instr))
 
     def test_recursive_method_saves_and_restores_its_call_frame(self):

@@ -152,11 +152,19 @@ class CodegenOverheadTests(unittest.TestCase):
                 if isinstance(item, Move) and isinstance(item.value, ListGet):
                     self.assertNotIsInstance(item.value.index, ListGet)
 
-    def test_object_table_slot_zero_is_null(self):
+    def test_object_address_table_slot_zero_is_null_with_multiple_classes(self):
         proj = project("""
             class Box { let value: int; }
+            class Bag { let size: int; }
             sprite Main {
-                fn main() -> int { let box: Box = new Box; box.value = 1; return box.value; }
+                fn main() -> int {
+                    let box: Box = new Box;
+                    let bag: Bag = new Bag;
+                    box.value = 1;
+                    bag.size = 2;
+                    Say(ToString(box.value + bag.size));
+                    return 0;
+                }
             }
         """)
         lists = [
@@ -166,6 +174,28 @@ class CodegenOverheadTests(unittest.TestCase):
             if name.endswith("__Object_Address__")
         ]
         self.assertEqual(lists, [[0]])
+
+    def test_single_class_has_no_object_tables(self):
+        proj = project("""
+            class Box { let value: int; }
+            sprite Main {
+                fn main() -> int {
+                    let box: Box = new Box;
+                    box.value = 1;
+                    Say(ToString(box.value));
+                    return 0;
+                }
+            }
+        """)
+        names = [
+            name
+            for target in proj["targets"]
+            for name, _ in target["lists"].values()
+        ]
+        self.assertFalse(any(
+            name.endswith(("__Object_Address__", "__Object_Class__", "__instances__"))
+            for name in names
+        ))
 
     def test_range_loop_is_chunked_with_periodic_wait(self):
         proj = project("""

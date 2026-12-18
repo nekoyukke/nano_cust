@@ -9,6 +9,12 @@ class Function():
     params: list[Variable]
     instr: Block
     annotations: set[str] = field(default_factory=set)
+    # Methods receive ``this`` and/or the object's field-list address as
+    # hidden trailing parameters (Scratch custom-block arguments are
+    # per-call, so no save/restore of global object cells is needed).
+    # Only the ones the body actually uses are present.
+    hidden_this: bool = False
+    hidden_addr: bool = False
     def __repr__(self) -> str:
         return self.format_repr()
     def format_repr(self, indent: int = 0) -> str:

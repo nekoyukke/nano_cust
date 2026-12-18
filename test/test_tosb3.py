@@ -200,6 +200,7 @@ class SB3Tests(unittest.TestCase):
             sprite Main {
                 fn main() -> int {
                     let value: int = Sin(30) + Cos(60) + Tan(45);
+                    Say(ToString(value));
                     return value;
                 }
             }
@@ -227,7 +228,7 @@ class SB3Tests(unittest.TestCase):
                     let rounded: int = Round(1.2);
                     let math: int = Abs(-2) + Floor(1.9) + Ceil(1.1) + Sqrt(4)
                         + Asin(0) + Acos(1) + Atan(1) + Ln(1) + Log(10) + Exp(1) + Exp10(2);
-                    if Contains(text, "b") { return random + size + rounded + math; }
+                    if Contains(text, "b") { Say(ToString(random + size + rounded + math)); return 0; }
                     return 0;
                 }
             }

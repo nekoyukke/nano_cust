@@ -118,7 +118,8 @@ class NewFeatureTests(unittest.TestCase):
                     xs.insert(1, 50);
                     xs.remove(0);
                     if xs.contains(50) {
-                        return xs.indexOf(2);
+                        Say(ToString(xs.indexOf(2)));
+                        return 0;
                     }
                     return -1;
                 }
@@ -226,7 +227,7 @@ class NewFeatureTests(unittest.TestCase):
             sprite Main {
                 @unwarp
                 fn game() -> int { return 1; }
-                fn compute() -> int { return 2; }
+                fn compute() -> int { let total: int = 0; for i in 0..3 { total += i; } return total; }
                 fn main() -> int { return compute() + game(); }
             }
         """)

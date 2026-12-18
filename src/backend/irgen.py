@@ -54,7 +54,18 @@ class IRGenerator:
         # Functions that call no user function at all.  Their calls need no
         # frame even without a hand-written @leaf annotation.
         self.leaf_functions: set[symbol.FunctionSymbol] = set()
+        # Per-method hidden-parameter needs: (needs_this, needs_addr).
+        self.method_needs: dict[symbol.FunctionSymbol, tuple[bool, bool]] = {}
+        # Callees whose result is captured at some call site, and callees
+        # reached from another sprite.  A function in neither set never has
+        # its return-value cell read, so its return stores can be dropped.
+        self.captured_callees: set[Function] = set()
+        self.cross_callees: set[Function] = set()
         self.current_function_symbol: symbol.FunctionSymbol | None = None
+        # Hidden this/address parameter variables of the method whose body
+        # is being generated (None outside methods that use them).
+        self.current_this: Variable | None = None
+        self.current_addr: Variable | None = None
         self.current_annotations: set[str] = set()
         self.sprite_positions: dict[symbol.SpriteSymbol, int] = {}
         # sprite整理
@@ -70,21 +81,20 @@ class IRGenerator:
         self.temp_pos = 0
         self.temp_floor = 0
         # variable and lists
-        self.trash:Variable
-        self.current_object: Variable
-        # Cached object_address[current_object], kept in sync wherever
-        # current_object is assigned, so implicit field access is a single
-        # list lookup instead of two.
-        self.current_address: Variable
         self.return_value: Variable
         self.object_address: ListInfo
-        self.object_clstype: ListInfo
         self.alloc_stack: ListInfo
         self.scope_stack: ListInfo
         self.Frame: ListInfo
         self.return_stack: ListInfo
-        self.class_instances: dict[symbol.ClassSymbol, ListInfo] = {}
-        self.class_ids: dict[symbol.ClassSymbol, int] = {}
+        # Member field lists of every class, and the first field list of
+        # each class (its length is the next object address, so its
+        # default-value pushes in `new` must be kept even if unread).
+        self.member_field_lists: set[int] = set()
+        self.address_source_lists: set[int] = set()
+        # Handle counter for a fieldless class in a single-class program,
+        # where no field list length can serve as the counter.
+        self.class_counter: dict[symbol.ClassSymbol, Variable] = {}
         self.temps: list[Variable] = []
         self.sprite_variable: dict[symbol.Symbol, Variable] = {}
         self.sprite_list: dict[symbol.Symbol, ListInfo] = {}
@@ -139,9 +149,102 @@ class IRGenerator:
         self.temp_pos+=1
         return temp
 
+    @property
+    def single_class(self) -> bool:
+        """Whether the program declares exactly one class.
+
+        Then an object's field-list address is simply ``handle - 1``
+        (handles start at 1; 0 is null), so no address table is needed.
+        """
+        return len(self.ctx.types) == 1
+
+    def _analyze_method_needs(self) -> None:
+        """Which hidden parameters each method actually needs.
+
+        ``this`` is needed when the body uses the object identity itself;
+        the address is needed for implicit/``this.`` field access.  An
+        implicit call (``other()`` or ``this.other()``) forwards both, so
+        needs propagate along those edges to a fixpoint.  A method that
+        needs neither gets no hidden parameters at all.
+        """
+        from dataclasses import fields as dataclass_fields, is_dataclass
+
+        needs: dict[symbol.FunctionSymbol, list[bool]] = {}
+        forwards: dict[symbol.FunctionSymbol, set[symbol.FunctionSymbol]] = {}
+
+        def walk(node: object, entry: list[bool], edges: set) -> None:
+            if isinstance(node, expr.CallExpr):
+                target = node.call
+                if isinstance(target, expr.Variable) and isinstance(
+                    target.sym, symbol.MethodSymbol
+                ):
+                    edges.add(target.sym.fnc)
+                    for argument in node.args:
+                        walk(argument, entry, edges)
+                    return
+                if (
+                    isinstance(target, expr.MemberExpr)
+                    and isinstance(target.expr, expr.ThisExpr)
+                    and isinstance(target.member.sym, symbol.MethodSymbol)
+                ):
+                    edges.add(target.member.sym.fnc)
+                    for argument in node.args:
+                        walk(argument, entry, edges)
+                    return
+            if (
+                isinstance(node, expr.MemberExpr)
+                and isinstance(node.expr, expr.ThisExpr)
+                and isinstance(node.member.sym, symbol.MemberSymbol)
+            ):
+                entry[1] = True
+                return
+            if isinstance(node, expr.ThisExpr):
+                entry[0] = True
+                return
+            if isinstance(node, expr.Variable) and isinstance(
+                node.sym, symbol.MemberSymbol
+            ):
+                entry[1] = True
+                return
+            if isinstance(node, (expr.Expr, stmt.Stmt)) and is_dataclass(node):
+                for field_info in dataclass_fields(node):
+                    walk(getattr(node, field_info.name), entry, edges)
+            elif isinstance(node, list):
+                for item in node:
+                    walk(item, entry, edges)
+
+        for node in self.program.instr:
+            if not isinstance(node, stmt.ClassDeclStmt):
+                continue
+            for method in node.method:
+                function_symbol = self._function_symbol(method)
+                entry = [False, False]
+                edges: set[symbol.FunctionSymbol] = set()
+                walk(method.body, entry, edges)
+                needs[function_symbol] = entry
+                forwards[function_symbol] = edges
+        changed = True
+        while changed:
+            changed = False
+            for function_symbol, edges in forwards.items():
+                entry = needs[function_symbol]
+                for callee in edges:
+                    callee_needs = needs.get(callee)
+                    if callee_needs is None:
+                        continue
+                    for index in (0, 1):
+                        if callee_needs[index] and not entry[index]:
+                            entry[index] = True
+                            changed = True
+        self.method_needs = {
+            function_symbol: (entry[0], entry[1])
+            for function_symbol, entry in needs.items()
+        }
+
     def visit(self) -> Module:
         "その名の通り。エントリーポイント"
         self._analyze_recursive_components()
+        self._analyze_method_needs()
         # Register sprite functions before generating any body.  This lets a
         # sprite call a function owned by a sprite that appears later in the
         # source file; the placeholder is completed when its owner is visited.
@@ -168,7 +271,54 @@ class IRGenerator:
                 if function_symbol is self.ctx.entry:
                     self.module.entry_point = function
                     break
+        self._strip_uncaptured_return_stores()
         return self.module
+
+    def _strip_uncaptured_return_stores(self) -> None:
+        """Drop ``return_value = expr`` when nobody reads the result.
+
+        Applies when every call site discards the result and the function
+        is never called across sprites (whose handler copies the cell).
+        Only pure values are dropped; a Random/Timer reporter still runs.
+        """
+        from dataclasses import fields as dataclass_fields, is_dataclass
+
+        def strip(block: Block, return_value: Variable) -> None:
+            kept: list[Stmt] = []
+            for instruction in block.instr:
+                if isinstance(instruction, Branch):
+                    strip(instruction.true_label, return_value)
+                    if instruction.false_label is not None:
+                        strip(instruction.false_label, return_value)
+                elif isinstance(instruction, While):
+                    strip(instruction.body, return_value)
+                if (
+                    isinstance(instruction, Move)
+                    and instruction.result is return_value
+                    and self._is_pure(instruction.value)
+                ):
+                    continue
+                kept.append(instruction)
+            block.instr = kept
+
+        for sprite in self.module.sprites:
+            return_value = next(
+                (variable for variable in sprite.variables
+                 if variable.name.endswith("__ReturnValue__")),
+                None,
+            )
+            if return_value is None:
+                continue
+            for function in sprite.func:
+                if function in self.captured_callees:
+                    continue
+                if function in self.cross_callees:
+                    continue
+                if "inline" in function.annotations:
+                    # An inlined body that becomes empty is handled by the
+                    # emitter, but keep @inline bodies intact regardless.
+                    continue
+                strip(function.instr, return_value)
 
     def _function_symbol(self, node: stmt.FunctionDeclStmt) -> symbol.FunctionSymbol:
         if isinstance(node.name.sym, symbol.MethodSymbol):
@@ -339,11 +489,21 @@ class IRGenerator:
         for function, function_node in zip(funcs, function_nodes):
             old_function_symbol = self.current_function_symbol
             old_annotations = self.current_annotations
+            old_this, old_addr = self.current_this, self.current_addr
             self.current_function_symbol = self._function_symbol(function_node)
             self.current_annotations = set(function_node.annotations)
+            hidden = function.params[
+                len(function.params) - function.hidden_this - function.hidden_addr:
+            ]
+            self.current_this = hidden[0] if function.hidden_this else None
+            self.current_addr = (
+                hidden[function.hidden_this] if function.hidden_addr else None
+            )
             function.instr = self.visit_stmt_entry(function_node.body)
             self.current_function_symbol = old_function_symbol
             self.current_annotations = old_annotations
+            self.current_this, self.current_addr = old_this, old_addr
+        self._prune_unread_field_pushes(funcs)
         # make_sprite() already registered the real target in module.sprites.
         # Appending a second Sprite here used to discard the runtime lists and
         # leave each source sprite represented twice.
@@ -370,6 +530,58 @@ class IRGenerator:
         for function_node in function_nodes:
             walk(function_node.body)
 
+    def _prune_unread_field_pushes(self, funcs: list[Function]) -> None:
+        """Drop default-value pushes for fields nobody ever reads.
+
+        ``new`` pushes a default into every member field list so the
+        address index exists.  For a write-only (or untouched) field the
+        push is unobservable -- a later replace-item beyond the list
+        length is a Scratch no-op -- except for each class's first field,
+        whose list length is the next object address.
+        """
+        from dataclasses import fields as dataclass_fields, is_dataclass
+
+        read_lists: set[int] = set()
+
+        def collect(value: object) -> None:
+            if isinstance(value, (Function, Sprite, Module)):
+                return
+            if isinstance(value, ListGet):
+                read_lists.add(id(value.list_id))
+            if is_dataclass(value):
+                for field_info in dataclass_fields(value):
+                    collect(getattr(value, field_info.name))
+            elif isinstance(value, list):
+                for item in value:
+                    collect(item)
+
+        for function in funcs:
+            collect(function.instr)
+        collect(self.sprite[self.sprite_pos].init)
+
+        def prune(block: Block) -> None:
+            kept: list[Stmt] = []
+            for instruction in block.instr:
+                if isinstance(instruction, Branch):
+                    prune(instruction.true_label)
+                    if instruction.false_label is not None:
+                        prune(instruction.false_label)
+                elif isinstance(instruction, While):
+                    prune(instruction.body)
+                if (
+                    isinstance(instruction, ListPush)
+                    and id(instruction.list_id) in self.member_field_lists
+                    and id(instruction.list_id) not in read_lists
+                    and id(instruction.list_id) not in self.address_source_lists
+                ):
+                    continue
+                kept.append(instruction)
+            block.instr = kept
+
+        for function in funcs:
+            prune(function.instr)
+        prune(self.sprite[self.sprite_pos].init)
+
     def make_sprite(self, sym: symbol.SpriteSymbol):
         """sprite用の環境を作っちゃう"""
         sprite = Sprite([], [], [], sym.name)
@@ -388,28 +600,23 @@ class IRGenerator:
 
     def make_runtime_variable(self):
         """特に変数"""
-        self.trash = self.new_variable("__trash", True)
-        self.current_object = self.new_variable("__CurrentObject__", True)
-        self.current_address = self.new_variable("__CurrentAddress__", True)
+        # No global current-object cells: methods receive this/address as
+        # hidden custom-block arguments, which are per-call in Scratch.
         self.return_value = self.new_variable("__ReturnValue__", True)
-        self.sprite[self.sprite_pos].variables.extend([
-            self.trash,
-            self.current_object,
-            self.current_address,
-            self.return_value,
-        ])
+        self.sprite[self.sprite_pos].variables.append(self.return_value)
         return
 
     def make_runtime_list(self):
         """オブジェクト関連"""
+        # The address table is only needed with several classes; with one
+        # class the address is handle - 1.  Lists that end up unused are
+        # filtered out by the emitter, so creating them here is harmless.
         self.object_address: ListInfo = self.new_list("__Object_Address__", None, True)
-        self.object_clstype: ListInfo = self.new_list("__Object_Class__", None, True)
         self.alloc_stack: ListInfo = self.new_list("__AllocStack__", None, True)
         self.scope_stack: ListInfo = self.new_list("__Scope_Stack__", None, True)
         self.Frame: ListInfo = self.new_list("__Frame__", None, True)
         self.return_stack: ListInfo = self.new_list("__ReturnStack__", None, True)
         self.sprite[self.sprite_pos].lists.append(self.object_address)
-        self.sprite[self.sprite_pos].lists.append(self.object_clstype)
         self.sprite[self.sprite_pos].lists.append(self.alloc_stack)
         self.sprite[self.sprite_pos].lists.append(self.scope_stack)
         self.sprite[self.sprite_pos].lists.append(self.Frame)
@@ -422,14 +629,17 @@ class IRGenerator:
         for i in self.ctx.sprites_variable[sym]:
             self._register_storage_item(i, self.ctx.val_type[i], sym)
         # 特にclass
-        for class_id, cls in enumerate(self.ctx.types.values(), start=1):
-            self.class_ids[cls] = class_id
-            instances = self.new_list(f"{cls.name}.__instances__", None)
-            self.class_instances[cls] = instances
-            self.sprite[self.sprite_pos].lists.append(instances)
-            for member in cls.member:
-                self._register_storage_item(member, self.ctx.member_type[member],sym)
-            self._register_storage_item("__class__address__", type.ListType(type.NumberType()), sym)
+        for cls in self.ctx.types.values():
+            for index, member in enumerate(cls.member):
+                self._register_storage_item(member, self.ctx.member_type[member], sym)
+                field_list = self.sprite_list[member]
+                self.member_field_lists.add(id(field_list))
+                if index == 0:
+                    self.address_source_lists.add(id(field_list))
+            if not cls.member and self.single_class:
+                counter = self.new_variable(f"{cls.name}.__count__", True)
+                self.class_counter[cls] = counter
+                self.sprite[self.sprite_pos].variables.append(counter)
 
     def _register_storage_item(self, item: symbol.VariableSymbol | symbol.MemberSymbol | str, tp: type.Type, sym:symbol.Symbol):
         """ストレージアイテムを保存"""
@@ -514,7 +724,29 @@ class IRGenerator:
                 handle = self.new_variable(self._storage_name(p) + ".__handle__")
                 self.list_handles[id(list_param)] = handle
                 self.sprite[self.sprite_pos].variables.append(handle)
-        name = node.name.ident
+        hidden_this = hidden_addr = False
+        if isinstance(node.name.sym, symbol.MethodSymbol):
+            hidden_this, hidden_addr = self.method_needs.get(sym, (False, False))
+            # Hidden trailing parameters.  They are also sprite variables
+            # so an @inline expansion can store into them and read them
+            # back as ordinary variables; in a normal procedure body the
+            # emitter renders them as argument reporters.
+            if hidden_this:
+                this_var = self.new_variable("__nc_this__", True)
+                self.sprite[self.sprite_pos].variables.append(this_var)
+                args.append(this_var)
+            if hidden_addr:
+                addr_var = self.new_variable("__nc_addr__", True)
+                self.sprite[self.sprite_pos].variables.append(addr_var)
+                args.append(addr_var)
+        # Qualify method names with their class: Scratch identifies a
+        # custom block by its proccode within a sprite, so two classes
+        # with a same-named method (or a sprite function of that name)
+        # would otherwise collide and call the wrong body.
+        if isinstance(node.name.sym, symbol.MethodSymbol):
+            name = f"{node.name.sym.cls.name}.{node.name.ident}"
+        else:
+            name = node.name.ident
         if inner_name:
             name += inner_name
         function_key = (sym, self.sprite_pos)
@@ -526,6 +758,8 @@ class IRGenerator:
             function.params = args
             function.instr = Block([])
             function.annotations = set(node.annotations)
+        function.hidden_this = hidden_this
+        function.hidden_addr = hidden_addr
         self.module_function[function_key] = function
         self.function_symbols[function] = sym
         return function
@@ -934,6 +1168,35 @@ class IRGenerator:
         self.sprite[self.sprite_pos].variables.append(cell)
         return cell
 
+    def this_expr(self) -> Expr:
+        if self.current_this is not None:
+            return VariableExpr(self.current_this)
+        return ImmExpr(Number(0))
+
+    def addr_expr(self) -> Expr:
+        """The hidden address value: a one-based field-list index.
+
+        Storing it one-based means field access can use it as the Scratch
+        index directly (the emitter's one-based conversion cancels the
+        ``- 1`` in the zero-based IR index), and with a single class it
+        is simply the object handle itself.
+        """
+        if self.current_addr is not None:
+            return VariableExpr(self.current_addr)
+        return ImmExpr(Number(0))
+
+    def field_index_expr(self) -> Expr:
+        """Zero-based IR index of this object's fields."""
+        if self.current_addr is not None:
+            return Sub(VariableExpr(self.current_addr), ImmExpr(Number(1)))
+        return ImmExpr(Number(0))
+
+    def address_of(self, handle: Expr) -> Expr:
+        """One-based field-list index for an object handle expression."""
+        if self.single_class:
+            return handle
+        return ListGet(self.object_address, handle)
+
     def concrete_list(self, node: expr.Expr) -> ListInfo | None:
         """The named Scratch list behind an expression, if it has one."""
         if isinstance(node, expr.Variable) and node.sym is not None:
@@ -1178,7 +1441,7 @@ class IRGenerator:
                     if not isinstance(field, ListInfo):
                         raise TypeError("object field storage must be a Scratch list")
                     return Expr_Result(
-                        ListGet(field, VariableExpr(self.current_address))
+                        ListGet(field, self.field_index_expr())
                     )
                 storage = self.get_val_list(node.sym)
                 if not isinstance(storage, Variable):
@@ -1214,7 +1477,7 @@ class IRGenerator:
                             self.get_function(node.call.sym.fnc),
                             self._normalize_call_arguments(node.call.sym.fnc, values),
                             preceding,
-                            VariableExpr(self.current_object),
+                            (self.this_expr(), self.addr_expr()),
                             transfers,
                             capture_result=not discard_result,
                         )
@@ -1235,13 +1498,23 @@ class IRGenerator:
                 }:
                     return self.visit_list_method(node, values, preceding, discard_result)
                 if isinstance(node.call, expr.MemberExpr) and isinstance(node.call.member.sym, symbol.MethodSymbol):
-                    receiver = self.visit_expr(node.call.expr)
                     transfers = self.list_argument_transfers(node.call.member.sym.fnc, node.args, values)
+                    if isinstance(node.call.expr, expr.ThisExpr):
+                        # Forward this/address directly, no recomputation.
+                        return self.emit_call(
+                            self.get_function(node.call.member.sym.fnc),
+                            self._normalize_call_arguments(node.call.member.sym.fnc, values),
+                            preceding,
+                            (self.this_expr(), self.addr_expr()),
+                            transfers,
+                            capture_result=not discard_result,
+                        )
+                    receiver = self.visit_expr(node.call.expr)
                     return self.emit_call(
                         self.get_function(node.call.member.sym.fnc),
                         self._normalize_call_arguments(node.call.member.sym.fnc, values),
                         [*receiver.stmt, *preceding],
-                        receiver.exp,
+                        (receiver.exp, None),
                         transfers,
                         capture_result=not discard_result,
                     )
@@ -1280,11 +1553,11 @@ class IRGenerator:
                     raise TypeError("object field storage must be a Scratch list")
                 if isinstance(node.expr, expr.ThisExpr):
                     return Expr_Result(
-                        ListGet(field, VariableExpr(self.current_address))
+                        ListGet(field, self.field_index_expr())
                     )
                 object_id = self.visit_expr(node.expr)
                 return Expr_Result(
-                    ListGet(field, ListGet(self.object_address, object_id.exp)),
+                    ListGet(field, Sub(self.address_of(object_id.exp), ImmExpr(Number(1)))),
                     object_id.stmt,
                 )
             
@@ -1292,7 +1565,7 @@ class IRGenerator:
             case expr.BoolLiteral():
                 return Expr_Result(ImmExpr(Number(1 if node.is_true else 0)))
             case expr.ThisExpr():
-                return Expr_Result(VariableExpr(self.current_object))
+                return Expr_Result(self.this_expr())
             case expr.IntLiteral():
                 return Expr_Result(ImmExpr(Number(node.number)))
             case expr.FloatLiteral():
@@ -1309,18 +1582,46 @@ class IRGenerator:
                     raise TypeError("new requires a class type")
                 cls = self.ctx.types[node.types.name]
                 result = self.get_temp()
-                address = self.get_temp()
-                instances = self.class_instances[cls]
-                instructions: list[Stmt] = [
-                    # Object handles and IR list indices are both zero-based.
-                    # The SB3 emitter performs the one-based Scratch conversion
-                    # exactly once when it lowers ListGet/ListSet/ListDelete.
-                    Move(result, ListLength(self.object_clstype)),
-                    Move(address, ListLength(instances)),
-                    ListPush(self.object_clstype, ImmExpr(Number(self.class_ids[cls]))),
-                    ListPush(self.object_address, VariableExpr(address)),
-                    ListPush(instances, ImmExpr(Number(1))),
-                ]
+                # Handles start at 1 (0 is null); field-list addresses are
+                # zero-based IR indices, converted to Scratch's one-based
+                # indexing by the emitter.  No class/instance tables are
+                # kept: nothing reads them.  With one class the address is
+                # handle - 1 and the first field list's length is the
+                # counter; with several classes an address table maps the
+                # handle to the per-class address (again the first field
+                # list's length, or 0 for a fieldless class).
+                if self.single_class:
+                    if cls.member:
+                        first_field = self.get_val_list(cls.member[0])
+                        assert isinstance(first_field, ListInfo)
+                        instructions: list[Stmt] = [
+                            Move(result, Add(
+                                ListLength(first_field), ImmExpr(Number(1))
+                            )),
+                        ]
+                    else:
+                        counter = self.class_counter[cls]
+                        instructions = [
+                            Move(result, Add(
+                                VariableExpr(counter), ImmExpr(Number(1))
+                            )),
+                            Move(counter, Add(
+                                VariableExpr(counter), ImmExpr(Number(1))
+                            )),
+                        ]
+                else:
+                    if cls.member:
+                        first_field = self.get_val_list(cls.member[0])
+                        assert isinstance(first_field, ListInfo)
+                        address_value: Expr = Add(
+                            ListLength(first_field), ImmExpr(Number(1))
+                        )
+                    else:
+                        address_value = ImmExpr(Number(1))
+                    instructions = [
+                        Move(result, ListLength(self.object_address)),
+                        ListPush(self.object_address, address_value),
+                    ]
                 for member in cls.member:
                     member_type = self.ctx.member_type[member]
                     if isinstance(member_type, type.ListType):
@@ -1405,29 +1706,38 @@ class IRGenerator:
         callee: Function,
         params: list[Expr],
         preceding: list[Stmt],
-        receiver: Expr | None = None,
+        receiver: tuple[Expr, Expr | None] | None = None,
         list_transfers: list[tuple[ListInfo | None, ListInfo, Expr, list[Stmt]]] | None = None,
         capture_result: bool = True,
     ) -> Expr_Result:
         """Emit a call and materialize its result in a temporary.
+
+        ``receiver`` is ``(this, address)`` for a method call; a None
+        address means "derive it from this".  Methods take this/address
+        as hidden trailing parameters -- Scratch custom-block arguments
+        are per-call, so no global object cells are saved or restored.
 
         Two calling conventions:
 
         * Light calls -- the callee cannot re-enter the caller (they are
           not in the same recursive component), which covers auto-detected
           leaf functions, @leaf/@inline functions, and ordinary calls.
-          Every call site restores current_object/current_address, so a
-          callee always returns with the object it was entered with; the
-          caller therefore only saves those two cells, in dedicated
-          variables, when the receiver actually changes the object.  The
-          return-value cell needs no saving either: the result is copied
+          The return-value cell needs no saving: the result is copied
           out immediately, and a caller only writes the cell again at its
           own return statement.
         * Frame calls -- caller and callee are in the same recursive
           component, so this call site can be re-entered while suspended.
-          Scalar variables are saved on the Frame stack, and the object
-          cells on the return stack when the receiver changes them.
+          Scalar variables are saved on the Frame stack.
         """
+        if capture_result:
+            self.captured_callees.add(callee)
+        callee_owner = next(
+            (sprite_pos for (sym, sprite_pos), function
+             in self.module_function.items() if function is callee),
+            self.sprite_pos,
+        )
+        if callee_owner != self.sprite_pos:
+            self.cross_callees.add(callee)
         result = self.get_temp() if capture_result else None
         callee_symbol = self.function_symbols.get(callee)
         recursive = self._requires_call_frame(callee)
@@ -1436,31 +1746,25 @@ class IRGenerator:
             or "leaf" in callee.annotations
             or callee_symbol in self.leaf_functions
         )
-        # ListGet/ListDelete take zero-based IR indices.  The last Scratch
-        # item is therefore length - 1, not length (which would be lowered to
-        # Scratch's out-of-range length + 1).
-        top = lambda: Sub(ListLength(self.return_stack), ImmExpr(Number(1)))
-        target = receiver or VariableExpr(self.current_object)
-        changes_object = (
-            receiver is not None
-            and not (isinstance(receiver, VariableExpr) and receiver.value is self.current_object)
-        )
-        # Materialize a non-trivial receiver once: it is read for both the
-        # object cell and the address cache.
+        params = list(params)
         target_setup: list[Stmt] = []
-        if changes_object and not isinstance(target, (VariableExpr, ImmExpr)):
-            target_cell = self.new_cell("receiver")
-            target_setup = [Move(target_cell, target)]
-            target = VariableExpr(target_cell)
-        set_object: list[Stmt] = []
-        if changes_object:
-            set_object = [
-                Move(self.current_object, target),
-                Move(
-                    self.current_address,
-                    ListGet(self.object_address, target),
-                ),
-            ]
+        if callee.hidden_this or callee.hidden_addr:
+            this_value, addr_value = receiver or (ImmExpr(Number(0)), None)
+            if callee.hidden_this and callee.hidden_addr and addr_value is None:
+                # Both hidden values read the receiver; materialize a
+                # non-trivial one so it is not evaluated twice.
+                if not isinstance(this_value, (VariableExpr, ImmExpr)):
+                    target_cell = self.new_cell("receiver")
+                    target_setup = [Move(target_cell, this_value)]
+                    this_value = VariableExpr(target_cell)
+                addr_value = self.address_of(this_value)
+            if callee.hidden_this:
+                params.append(this_value)
+            if callee.hidden_addr:
+                params.append(
+                    addr_value if addr_value is not None
+                    else self.address_of(this_value)
+                )
         capture: list[Stmt] = (
             [Move(result, VariableExpr(self.return_value))]
             if result is not None else []
@@ -1495,19 +1799,12 @@ class IRGenerator:
                     ),
                 ))
         if light:
-            saved_object = self.new_cell("saved_object") if changes_object else None
-            saved_address = self.new_cell("saved_address") if changes_object else None
             instructions: list[Stmt] = [
                 *preceding,
                 *copy_in,
                 *target_setup,
-                *([Move(saved_object, VariableExpr(self.current_object))] if saved_object else []),
-                *([Move(saved_address, VariableExpr(self.current_address))] if saved_address else []),
-                *set_object,
                 Call(callee, params),
                 *capture,
-                *([Move(self.current_object, VariableExpr(saved_object))] if saved_object else []),
-                *([Move(self.current_address, VariableExpr(saved_address))] if saved_address else []),
                 *copy_out,
             ]
             return Expr_Result(
@@ -1516,12 +1813,7 @@ class IRGenerator:
             )
         # Scratch variables are sprite-wide.  Save the caller's scalar
         # variables so recursive/re-entrant calls cannot overwrite them.
-        protected = {
-            id(self.trash),
-            id(self.current_object),
-            id(self.current_address),
-            id(self.return_value),
-        }
+        protected = {id(self.return_value)}
         if result is not None:
             protected.add(id(result))
         frame_variables = [
@@ -1533,9 +1825,6 @@ class IRGenerator:
             *copy_in,
             *target_setup,
             *[ListPush(self.Frame, VariableExpr(variable)) for variable in frame_variables],
-            *([ListPush(self.return_stack, VariableExpr(self.current_object))] if changes_object else []),
-            *([ListPush(self.return_stack, VariableExpr(self.current_address))] if changes_object else []),
-            *set_object,
             Call(callee, params),
             *capture,
             *[
@@ -1552,12 +1841,6 @@ class IRGenerator:
                     ),
                 )
             ],
-            *([
-                Move(self.current_address, ListGet(self.return_stack, top())),
-                ListDelete(self.return_stack, top()),
-                Move(self.current_object, ListGet(self.return_stack, top())),
-                ListDelete(self.return_stack, top()),
-            ] if changes_object else []),
             *copy_out,
         ]
         return Expr_Result(
@@ -1663,7 +1946,7 @@ class IRGenerator:
                     field = self.get_val_list(node.left.sym)
                     if not isinstance(field, ListInfo):
                         raise TypeError("object field storage must be a Scratch list")
-                    address = VariableExpr(self.current_address)
+                    address = self.field_index_expr()
                     right = self.visit_expr(node.right)
                     value = (
                         self._compound_value(node, ListGet(field, address), right.exp)
@@ -1692,7 +1975,7 @@ class IRGenerator:
                     raise TypeError("object field storage must be a Scratch list")
                 if isinstance(node.left.expr, expr.ThisExpr):
                     right = self.visit_expr(node.right)
-                    address = VariableExpr(self.current_address)
+                    address = self.field_index_expr()
                     value = (
                         self._compound_value(node, ListGet(field, address), right.exp)
                         if compound else self.stored_value(right.exp, self._left_type(node.left))
@@ -1702,11 +1985,11 @@ class IRGenerator:
                         [*right.stmt, ListSet(field, address, value)],
                     )
                 object_id = self.visit_expr(node.left.expr)
-                # Materialize the receiver and its address so neither is
-                # looked up twice by a compound assignment.
-                receiver = self.new_cell("receiver")
+                # Capture the address before evaluating the right side, so
+                # a compound assignment reads and writes the same slot even
+                # if the right side reassigns the receiver variable.
                 address_cell = self.new_cell("address")
-                address = VariableExpr(address_cell)
+                address = Sub(VariableExpr(address_cell), ImmExpr(Number(1)))
                 right = self.visit_expr(node.right)
                 value = (
                     self._compound_value(node, ListGet(field, address), right.exp)
@@ -1716,8 +1999,7 @@ class IRGenerator:
                     value,
                     [
                         *object_id.stmt,
-                        Move(receiver, object_id.exp),
-                        Move(address_cell, ListGet(self.object_address, VariableExpr(receiver))),
+                        Move(address_cell, self.address_of(object_id.exp)),
                         *right.stmt,
                         ListSet(field, address, value),
                     ],

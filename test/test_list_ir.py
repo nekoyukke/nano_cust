@@ -1,7 +1,7 @@
 import unittest
 
 from src.backend.ir.list import ListGet, ListLength
-from src.backend.ir.flow import Branch, While
+from src.backend.ir.flow import Branch, Return, While
 from src.backend.ir.stmt import ListPush, ListReset, ListSet, Move
 from src.backend.irgen import IRGenerator
 from src.frontend.ast.context import Context
@@ -42,9 +42,8 @@ class ListIRTests(unittest.TestCase):
         self.assertTrue(any(isinstance(item, ListReset) for item in instructions))
         self.assertTrue(any(isinstance(item, ListSet) for item in instructions))
 
-        returned = instructions[-1]
-        self.assertIsInstance(instructions[-2], Move)
-        self.assertIsInstance(instructions[-2].value, ListGet)
+        # main's return value is unobservable, so its store is dropped.
+        self.assertIsInstance(instructions[-1], Return)
 
     def test_for_in_captures_the_list_length_before_looping(self):
         module = build("""
@@ -108,6 +107,18 @@ class ListIRTests(unittest.TestCase):
             }
         """)
 
+        # The length expression is the (dropped) return value of main;
+        # check it through a captured helper result instead.
+        module = build("""
+            sprite Main {
+                fn size() -> int {
+                    let values: list int;
+                    values.push(10);
+                    return values.length();
+                }
+                fn main() -> int { Say(ToString(size())); return 0; }
+            }
+        """)
         value_move = module.sprites[0].func[0].instr.instr[-2]
         self.assertIsInstance(value_move, Move)
         self.assertIsInstance(value_move.value, ListLength)
