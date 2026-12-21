@@ -82,6 +82,9 @@ sprite Main {
     let eng_ray_h: int = 0;
     let eng_ray_cols: int = 0;
     let eng_ray_fov: number = 66;
+    // 水平線の画面 Y オフセット（px）。正で水平線が上がる＝下を向く。
+    // eng_ray_pitch_set() で設定（±90 にクランプ）。既定 0 は従来通り。
+    let eng_ray_pitch: number = 0;
     let eng_zbuf: list number;
     let eng_ray_hit_type: int = 0;
     let eng_ray_hit_side: int = 0;
@@ -274,6 +277,7 @@ sprite Main {
         let dy: number = y2 - y1;
         return Sqrt(dx * dx + dy * dy);
     }
+    @noyield
     fn eng_angle_norm(a: number) -> number {
         let r: number = a;
         while r > 180 { r -= 360; }
@@ -600,6 +604,7 @@ sprite Main {
         return 0;
     }
     // 3D 空間のパーティクルを点として投影描画する（座標はマップ単位）。
+    @noyield
     fn eng_part_draw3d(px: number, py: number, ang: number) -> int {
         for i in 0..eng_part_x.length() {
             let dx: number = eng_part_x[i] - px;
@@ -611,7 +616,7 @@ sprite Main {
                 let rel: number = eng_angle_norm(ea - ang);
                 if rel > 0 - eng_ray_fov / 2 && rel < eng_ray_fov / 2 {
                     let sx: number = rel / eng_ray_fov * 480;
-                    let sy: number = eng_rand(0 - 30, 30) / dist;
+                    let sy: number = eng_ray_pitch + eng_rand(0 - 30, 30) / dist;
                     eng_rect(sx, sy, eng_part_size[i], eng_part_size[i], eng_part_color[i]);
                 }
             }
@@ -621,6 +626,7 @@ sprite Main {
 
     // ================= text (3x5 pixel font) =================
 
+    @noyield
     fn eng_char_index(ch: string) -> int {
         for i in 0..TextLength(eng_font_charset) {
             if LetterOf(i + 1, eng_font_charset) == ch { return i; }
@@ -631,6 +637,7 @@ sprite Main {
         return TextLength(text) * 4 * size;
     }
     // 左上 (x, y) から size 倍で描く。大文字・数字・記号のみ（小文字は空白扱い）。
+    @noyield
     fn eng_text(x: number, y: number, size: number, color: string, text: string) -> int {
         for ci in 0..TextLength(text) {
             let ch: string = LetterOf(ci + 1, text);
@@ -673,6 +680,16 @@ sprite Main {
         eng_ray_h = h;
         return 0;
     }
+    // 水平線の画面 Y オフセット（px）を設定する。正で水平線が上がる
+    // （下を向く）、負で下がる（上を向く）。±90 にクランプ。
+    // 壁・天井床・ビルボード・3D パーティクルに反映される。
+    // 引数ではなくフィールドで持つのは、既存の eng_ray_render 等の
+    // 呼び出しを壊さないため（設定しなければ 0 = 従来通り）。
+    fn eng_ray_pitch_set(pitch: number) -> int {
+        eng_ray_pitch = eng_clamp(pitch, 0 - 90, 90);
+        return 0;
+    }
+    fn eng_ray_pitch_get() -> number { return eng_ray_pitch; }
     fn eng_ray_palette(type: int, near: string, side: string, far: string) -> int {
         while eng_ray_pal_near.length() <= type {
             eng_ray_pal_near.push("#ff00ff");
@@ -701,6 +718,7 @@ sprite Main {
         return ToNumber(LetterOf(gy * eng_ray_w + gx + 1, eng_ray_s)) != 0;
     }
     // DDA レイキャスト。距離を返し、eng_ray_hit_type/side/u を設定する。
+    @noyield
     fn eng_ray_cast(px: number, py: number, a: number) -> number {
         let dx: number = Cos(a);
         let dy: number = Sin(a);
@@ -764,11 +782,24 @@ sprite Main {
         if side == 1 { return eng_ray_pal_side[t]; }
         return eng_ray_pal_near[t];
     }
-    // 画面全体にレイキャスト描画する。cols が解像度（160 で高精細）。
+    // 画面全体にレイキャスト描画する。cols が解像度（160 でも @noyield で
+    // 描画途中に譲歩が入らないのでちらつかない。重い場合は下げる）。
+    // 天井・床のグラデーションは全幅バンド6本を先に描き、列ごとは壁1本だけにする。
+    // 列ごとに天井/床まで描くと線の本数が7倍になり、1フレームの描画が
+    // 画面更新に間に合わずちらつくため。
+    @noyield
     fn eng_ray_render(px: number, py: number, ang: number, cols: int, fov: number) -> int {
         eng_ray_cols = cols;
         eng_ray_fov = fov;
         ClearPen();
+        // バンドは水平線（eng_ray_pitch）基準。最外段は高さ 240 にして
+        // ピッチが ±90 でも画面端まで隙間なく覆う。
+        eng_rect(0, eng_ray_pitch + 240, 480, 240, eng_ray_sky1);
+        eng_rect(0, eng_ray_pitch + 90, 480, 60, eng_ray_sky2);
+        eng_rect(0, eng_ray_pitch + 30, 480, 60, eng_ray_sky3);
+        eng_rect(0, eng_ray_pitch - 30, 480, 60, eng_ray_floor1);
+        eng_rect(0, eng_ray_pitch - 90, 480, 60, eng_ray_floor2);
+        eng_rect(0, eng_ray_pitch - 240, 480, 240, eng_ray_floor3);
         eng_zbuf.clear();
         let width: number = 480 / cols;
         PenSize(width + 0.5);
@@ -782,28 +813,19 @@ sprite Main {
             if h > 340 { h = 340; }
             let x: number = 0 - 240 + width / 2 + col * width;
             let top: number = h / 2;
-            eng_line(x, 180, x, 120, eng_ray_sky1, width + 0.5);
-            eng_line(x, 120, x, 60, eng_ray_sky2, width + 0.5);
-            if top < 60 {
-                eng_line(x, 60, x, top, eng_ray_sky3, width + 0.5);
-            }
             let stripe: number = eng_ray_hit_u * 4;
             stripe = stripe - Floor(stripe);
             let color: string = eng_ray_wall_color(eng_ray_hit_type, eng_ray_hit_side, corr);
             if stripe < 0.12 || eng_ray_hit_u < 0.03 || eng_ray_hit_u > 0.97 {
                 color = "#14141c";
             }
-            eng_line(x, top, x, 0 - top, color, width + 0.5);
-            if top < 60 {
-                eng_line(x, 0 - top, x, 0 - 60, eng_ray_floor1, width + 0.5);
-            }
-            eng_line(x, 0 - 60, x, 0 - 120, eng_ray_floor2, width + 0.5);
-            eng_line(x, 0 - 120, x, 0 - 180, eng_ray_floor3, width + 0.5);
+            eng_line(x, eng_ray_pitch + top, x, eng_ray_pitch - top, color, width + 0.5);
         }
         return 0;
     }
     // ビルボード（常にカメラを向く板）を z バッファ付きで描く。
     // scale は距離 1 での画面上の高さ（px）。body=胴、head=頭の色。
+    @noyield
     fn eng_ray_billboard(x: number, y: number, px: number, py: number,
                          ang: number, scale: number, body: string, head: string) -> int {
         let dx: number = x - px;
@@ -824,10 +846,13 @@ sprite Main {
             let col: int = Floor((cx + 240) / width);
             if col >= 0 && col < eng_ray_cols {
                 if dist < eng_zbuf[col] {
-                    eng_line(cx, size * 0.28, cx, 0 - size / 2, body, width + 0.5);
-                    eng_line(cx, size / 2, cx, size * 0.3, head, width + 0.5);
+                    eng_line(cx, eng_ray_pitch + size * 0.28, cx,
+                             eng_ray_pitch - size / 2, body, width + 0.5);
+                    eng_line(cx, eng_ray_pitch + size / 2, cx,
+                             eng_ray_pitch + size * 0.3, head, width + 0.5);
                     if Abs(cx - sx) < size * 0.12 {
-                        eng_line(cx, size * 0.42, cx, size * 0.36, "#14141c", width + 0.5);
+                        eng_line(cx, eng_ray_pitch + size * 0.42, cx,
+                                 eng_ray_pitch + size * 0.36, "#14141c", width + 0.5);
                     }
                 }
             }
@@ -849,13 +874,24 @@ sprite Main {
         eng_my = ny;
         return 0;
     }
+    @noyield
     fn eng_ray_minimap(px: number, py: number, ang: number,
                        ox: number, oy: number, scale: number) -> int {
+        // 壁セルは行ごとに連続区間を1本の線にまとめる（線の本数を減らす）
         for gy in 0..eng_ray_h {
-            for gx in 0..eng_ray_w {
+            let gx: int = 0;
+            while gx < eng_ray_w {
                 let t: int = ToNumber(LetterOf(gy * eng_ray_w + gx + 1, eng_ray_s));
                 if t != 0 {
-                    eng_rect(ox + gx * scale, oy - gy * scale, scale, scale, "#222222");
+                    let start: int = gx;
+                    while gx < eng_ray_w &&
+                          ToNumber(LetterOf(gy * eng_ray_w + gx + 1, eng_ray_s)) != 0 {
+                        gx += 1;
+                    }
+                    eng_rect(ox + (start + gx) * scale / 2, oy - gy * scale,
+                             (gx - start) * scale, scale, "#222222");
+                } else {
+                    gx += 1;
                 }
             }
         }

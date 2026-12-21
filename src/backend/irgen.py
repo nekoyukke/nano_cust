@@ -850,7 +850,7 @@ class IRGenerator:
             case _:
                 raise TypeError(f"unsupported type: {tp}")
     
-    def yield_check(self) -> list[Stmt]:
+    def yield_check(self) -> tuple[list[Stmt], list[Stmt]]:
         """Periodic frame yield inside warp loops.
 
         Functions run with Scratch's "run without screen refresh" by
@@ -858,13 +858,30 @@ class IRGenerator:
         Every 256 iterations the loop waits 0 seconds, handing one frame
         back to the renderer.  @unwarp functions already yield every
         iteration, so they get no counter.
+
+        Returns (init, check): init resets the counter and must run once
+        before the loop, check runs at the top of each iteration.  The
+        reset matters: without it the counter accumulates across calls,
+        so a short loop inside a per-frame render (e.g. a raycast DDA
+        called once per column) fires Wait(0) in the middle of drawing,
+        showing a half-drawn frame -- visible flicker.  With the reset,
+        only a single loop entry that itself runs 256+ iterations yields.
+
+        @noyield functions get no yield at all: the caller promises the
+        loops terminate quickly (e.g. one frame of drawing), and a
+        Wait(0) landing mid-draw would show a half-drawn frame.  The
+        trade-off is real -- a @noyield function that loops forever or
+        runs long freezes the stage with no redraw.
         """
         if "unwarp" in self.current_annotations:
-            return []
+            return [], []
+        if "noyield" in self.current_annotations:
+            return [], []
         counter = self.new_cell("yield")
         # The counter only ever increments by one and resets at 256, so a
         # single equality test replaces the >= double comparison.
-        return [
+        init = [Move(counter, ImmExpr(Number(0)))]
+        check = [
             Move(counter, Add(VariableExpr(counter), ImmExpr(Number(1)))),
             Branch(
                 Eq(VariableExpr(counter), ImmExpr(Number(256))),
@@ -875,6 +892,7 @@ class IRGenerator:
                 None,
             ),
         ]
+        return init, check
 
     def chunked_loop(
         self,
@@ -893,7 +911,7 @@ class IRGenerator:
         re-read by both loop conditions, so a body that assigns the loop
         variable behaves as it did with the plain while form.
         """
-        if "unwarp" in self.current_annotations:
+        if "unwarp" in self.current_annotations or "noyield" in self.current_annotations:
             return [While(Lt(VariableExpr(index), VariableExpr(bound)), Block(inner_body))]
         if chunk_end is None:
             chunk_end = self.new_cell("chunk_end")
@@ -1025,8 +1043,10 @@ class IRGenerator:
                 assert isinstance(condition.exp, BoolExpr)
                 with self.reserve_temps():
                     body = self.visit_stmt_entry(node.loop)
-                body.instr = [*self.yield_check(), *body.instr]
-                return [*condition.stmt, While(condition.exp, body)]
+                yield_init, yield_check = self.yield_check()
+                body.instr = [*yield_check, *body.instr]
+                return [*condition.stmt, *yield_init,
+                        While(condition.exp, body)]
             case stmt.ForEachStmt():
                 if isinstance(node.iterator, expr.RangeExpr):
                     if not node.variable.sym:
@@ -1100,8 +1120,9 @@ class IRGenerator:
                 # Deleting a matching item shifts the following items left,
                 # so do not advance the cursor on that path.  This also
                 # removes duplicate registrations defensively.
+                yield_init, yield_check = self.yield_check()
                 body = Block([
-                    *self.yield_check(),
+                    *yield_check,
                     Branch(
                         Eq(ListGet(self.alloc_stack, VariableExpr(index)), value.exp),
                         Block([ListDelete(self.alloc_stack, VariableExpr(index))]),
@@ -1111,6 +1132,7 @@ class IRGenerator:
                 return [
                     *value.stmt,
                     Move(index, ImmExpr(Number(0))),
+                    *yield_init,
                     While(Lt(VariableExpr(index), ListLength(self.alloc_stack)), body),
                 ]
             case stmt.UnSaveNode():

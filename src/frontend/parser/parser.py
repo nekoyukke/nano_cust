@@ -372,7 +372,7 @@ class Parser():
         while self.check(TokenType.AT):
             self.advance()
             annotation = self.consume(TokenType.ID, "@ の後にはアノテーション名が必要です")
-            if annotation.value not in {"inline", "leaf", "pure", "warp", "unwarp"}:
+            if annotation.value not in {"inline", "leaf", "pure", "warp", "unwarp", "noyield"}:
                 self.CallError(
                     f"未対応のアノテーション: @{annotation.value}",
                     _base.ASTNode(annotation.line, annotation.column - 1, annotation.len + 1),
@@ -385,6 +385,11 @@ class Parser():
             if {annotation.value, "warp" if annotation.value == "unwarp" else "unwarp"} <= set(annotations + [annotation.value]) and annotation.value in {"warp", "unwarp"}:
                 self.CallError(
                     "@warp と @unwarp は同時には指定できません",
+                    _base.ASTNode(annotation.line, annotation.column - 1, annotation.len + 1),
+                )
+            if {annotation.value, "unwarp" if annotation.value == "noyield" else "noyield"} <= set(annotations + [annotation.value]) and annotation.value in {"unwarp", "noyield"}:
+                self.CallError(
+                    "@unwarp と @noyield は同時には指定できません（@unwarp は毎回再描画するので譲歩自体が無く、@noyield は意味を持ちません）",
                     _base.ASTNode(annotation.line, annotation.column - 1, annotation.len + 1),
                 )
             annotations.append(annotation.value)

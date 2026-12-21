@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -29,6 +30,27 @@ class EngineTests(unittest.TestCase):
 
     def test_fps_demo_compiles(self):
         self.compile(ROOT / "examples" / "fps_demo.nc")
+
+
+    def test_fps_spawn_is_not_inside_a_wall(self):
+        # Regression: the player used to spawn at (2.5, 2.5), which is a
+        # wall cell in the demo map, so WASD movement was always blocked.
+        source = (ROOT / "examples" / "fps_demo.nc").read_text(encoding="utf-8")
+        map_s = re.search(r'let map_s: string = "([0-9]+)"', source).group(1)
+        width = 14
+        spawns = re.findall(r"\bpx = ([0-9.]+);\s*py = ([0-9.]+);", source)
+        field = re.search(
+            r"let px: number = ([0-9.]+);\s*let py: number = ([0-9.]+);", source
+        )
+        spawns.append(field.groups())
+        self.assertTrue(spawns)
+        for px_s, py_s in spawns:
+            px, py = float(px_s), float(py_s)
+            cell = map_s[int(py) * width + int(px)]
+            self.assertEqual(cell, "0", f"spawn ({px}, {py}) is inside a wall")
+            # Facing east (ang = 0): the cell ahead must be open too.
+            ahead = map_s[int(py) * width + int(px) + 1]
+            self.assertEqual(ahead, "0", "cell east of spawn is a wall")
 
     def test_platformer_demo_compiles(self):
         self.compile(ROOT / "examples" / "platformer_demo.nc")

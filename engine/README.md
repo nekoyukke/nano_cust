@@ -122,7 +122,8 @@ y: `[(h-1-gy)*tile, (h-gy)*tile)` を占めます（y 上向き）。
 | `eng_ray_palette(type, near, side, far)` | 壁種別ごとの色（近/側面/遠） |
 | `eng_ray_sky(sky1, sky2, sky3, floor1, floor2, floor3)` | 天井・床のグラデーション色 |
 | `eng_ray_cast(px, py, ang)` | DDA レイキャスト。距離を返し `eng_ray_hit_type` / `eng_ray_hit_side` / `eng_ray_hit_u` を設定 |
-| `eng_ray_render(px, py, ang, cols, fov)` | 画面全体を描画（cols が解像度、160 で高精細） |
+| `eng_ray_render(px, py, ang, cols, fov)` | 画面全体を描画（cols が解像度。描画経路は `@noyield` なので 160 でも描画途中に譲歩が入らずちらつかない。重い場合は下げる） |
+| `eng_ray_pitch_set(pitch)` / `eng_ray_pitch_get()` | 水平線の画面 Y オフセット px（正で水平線が上がる＝下向き、負で上向き。±90 にクランプ）。壁・天井床・ビルボード・3D パーティクルに反映。既定 0。引数ではなくフィールドで持つので既存の描画呼び出しはそのまま使える |
 | `eng_ray_billboard(x, y, px, py, ang, scale, body, head)` | z バッファ付きビルボード。scale は距離 1 での画面高さ px |
 | `eng_ray_solid(x, y)` | マップ座標が壁か |
 | `eng_ray_try_move(px, py, dx, dy, radius)` | 壁ずり移動。結果は `eng_mx` / `eng_my` |

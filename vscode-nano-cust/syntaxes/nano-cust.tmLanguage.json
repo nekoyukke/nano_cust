@@ -16,7 +16,7 @@
     ] },
     "strings": { "patterns": [{ "name": "string.quoted.double.nano-cust", "begin": "\"", "end": "\"", "patterns": [{ "name": "constant.character.escape.nano-cust", "match": "\\\\(?:[\\\"\\\\nrt]|.)" }] }] },
     "annotations": { "patterns": [
-      { "match": "(@)(?:inline|leaf|pure|warp|unwarp)\\b", "captures": { "1": { "name": "punctuation.definition.annotation.nano-cust" }, "0": { "name": "storage.modifier.annotation.nano-cust" } } },
+      { "match": "(@)(?:inline|leaf|pure|warp|unwarp|noyield)\\b", "captures": { "1": { "name": "punctuation.definition.annotation.nano-cust" }, "0": { "name": "storage.modifier.annotation.nano-cust" } } },
       { "match": "@[A-Za-z_぀-ヿ㐀-鿿][A-Za-z0-9_぀-ヿ㐀-鿿]*\\b", "name": "storage.modifier.annotation.nano-cust" }
     ] },
     "declarations": { "patterns": [

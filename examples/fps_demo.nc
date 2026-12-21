@@ -1,11 +1,13 @@
 // FPS demo built on engine/engine.nc
-// 操作: W/S 前後, A/D 横移動, ←/→・Q/E 旋回, Shift ダッシュ,
+// 操作: マウス 視点移動（左右旋回＋上下ピッチ。画面端に寄せると
+//       その方向へ回り続ける）, W/S 前後, A/D 横移動,
+//       ←/→・Q/E 旋回, Shift ダッシュ,
 //       Space/クリック 射撃, R リロード（ゲームオーバー時も R で再開）
 import "../engine/engine.nc";
 
 sprite Main {
-    let px: number = 2.5;
-    let py: number = 2.5;
+    let px: number = 1.5;
+    let py: number = 1.5;
     let ang: number = 0;
     let hp: int = 100;
     let score: int = 0;
@@ -15,6 +17,18 @@ sprite Main {
     let hurt_t: int = 0;
     let flash_t: int = 0;
     let bob: number = 0;
+    // マウス視点移動。前フレームのマウス座標との差分で回す
+    // （Scratch にはカーソルを中央へ戻す手段がないため）。
+    let prev_mx: number = 0;
+    let prev_my: number = 0;
+    let mouse_ready: int = 0;
+    let pitch: number = 0;
+    let mouse_sens: number = 0.18;      // 旋回: 度 / マウス 1px
+    let pitch_sens: number = 0.45;      // ピッチ: 水平線 px / マウス 1px
+    let edge_turn: number = 2.5;        // 画面端での旋回速度（度/フレーム）
+    // 描画解像度（列数）。描画関数は @noyield なので描画途中に
+    // 譲歩が入らずちらつかない。重い場合は下げる。
+    let render_cols: int = 160;
     let map_s: string = "1111111111111110000000000001101110011100011000100000100110001022001001100000200000011011000000110110000033000001100110000110011000000000000110001100110001100010000010011000000000000111111111111111";
 
     // Literal PlaySound("....wav") mentions embed the file; after that the
@@ -38,10 +52,39 @@ sprite Main {
         return 0;
     }
 
+    // マウス移動量で視点を回す。カーソルが画面端に張り付いたら
+    // その方向へ一定速度で回し続ける（端で旋回が止まらないように）。
+    fn mouse_look() -> int {
+        let mx: number = eng_mouse_x();
+        let my: number = eng_mouse_y();
+        if mouse_ready == 0 {
+            // 初回は前回値を現在値に合わせて跳ねを防ぐ
+            prev_mx = mx;
+            prev_my = my;
+            mouse_ready = 1;
+        }
+        if hp > 0 {
+            ang += (mx - prev_mx) * mouse_sens;
+            // マウスを上へ動かすと上を向く＝水平線が下がる
+            pitch -= (my - prev_my) * pitch_sens;
+            if mx > 220 { ang += edge_turn; }
+            if mx < 0 - 220 { ang -= edge_turn; }
+            if my > 160 { pitch -= 2; }
+            if my < 0 - 160 { pitch += 2; }
+            pitch = eng_clamp(pitch, 0 - 90, 90);
+            eng_ray_pitch_set(pitch);
+        }
+        prev_mx = mx;
+        prev_my = my;
+        return 0;
+    }
+
     fn reset_game() -> int {
-        px = 2.5;
-        py = 2.5;
+        px = 1.5;
+        py = 1.5;
         ang = 0;
+        pitch = 0;
+        eng_ray_pitch_set(0);
         hp = 100;
         score = 0;
         ammo = 12;
@@ -125,6 +168,7 @@ sprite Main {
         return 0;
     }
 
+    @noyield
     fn draw_gun() -> int {
         let bob_y: number = Sin(bob) * 4;
         eng_line(30, -180 + bob_y, 12, -95 + bob_y, "#1c1c22", 10);
@@ -142,6 +186,19 @@ sprite Main {
         return 0;
     }
 
+    // 敵ビルボードをまとめて描く。main（@unwarp）側でループすると
+    // 描画途中に再描画が入ってちらつくため、@noyield 関数に寄せる。
+    @noyield
+    fn draw_enemies() -> int {
+        for i in 0..eng_ent_slots() {
+            if eng_ent_is_alive(i) {
+                eng_ray_billboard(eng_ent_get_x(i), eng_ent_get_y(i),
+                                  px, py, ang, 190, "#d63a2f", "#f2c14e");
+            }
+        }
+        return 0;
+    }
+
     @unwarp
     fn main() -> int {
         eng_init();
@@ -149,6 +206,7 @@ sprite Main {
         reset_game();
         while true {
             eng_frame_begin();
+            mouse_look();
             if hp > 0 {
                 if eng_key_down("left arrow") || eng_key_down("q") { ang -= 3.2; }
                 if eng_key_down("right arrow") || eng_key_down("e") { ang += 3.2; }
@@ -186,13 +244,8 @@ sprite Main {
                 if eng_key_pressed("r") { reset_game(); }
             }
             eng_part_update(0);
-            eng_ray_render(px, py, ang, 160, 66);
-            for i in 0..eng_ent_slots() {
-                if eng_ent_is_alive(i) {
-                    eng_ray_billboard(eng_ent_get_x(i), eng_ent_get_y(i),
-                                      px, py, ang, 190, "#d63a2f", "#f2c14e");
-                }
-            }
+            eng_ray_render(px, py, ang, render_cols, 66);
+            draw_enemies();
             eng_part_draw3d(px, py, ang);
             eng_ray_minimap(px, py, ang, -236, 172, 5);
             draw_gun();

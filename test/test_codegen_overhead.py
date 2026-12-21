@@ -226,6 +226,33 @@ class CodegenOverheadTests(unittest.TestCase):
             isinstance(item, While) for item in outer.body.instr
         ))
 
+    def test_while_yield_counter_resets_on_loop_entry(self):
+        # Regression: the yield counter used to accumulate across calls,
+        # so a short while loop called per render column (raycast DDA)
+        # fired Wait(0) mid-draw and the half-drawn frame flickered.
+        # The counter must be reset to 0 immediately before the loop.
+        module = build("""
+            sprite Main {
+                fn cast(n: int) -> int {
+                    let i: int = 0;
+                    while i < n { i += 1; }
+                    return i;
+                }
+                fn main() -> int { return cast(10); }
+            }
+        """)
+        cast = module.sprites[0].func[0].instr.instr
+        loop_at = next(i for i, item in enumerate(cast)
+                       if isinstance(item, While))
+        resets = [
+            item for item in cast[:loop_at]
+            if isinstance(item, Move)
+            and "yield" in item.result.name
+            and isinstance(item.value, ImmExpr)
+            and item.value.value.value == 0
+        ]
+        self.assertEqual(len(resets), 1)
+
     def test_while_yield_check_is_single_equality(self):
         proj = project("""
             sprite Main {
@@ -371,3 +398,56 @@ class CodegenOverheadTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NoyieldTests(unittest.TestCase):
+    def test_noyield_while_loop_has_no_wait(self):
+        proj = project("""
+            sprite Main {
+                @noyield
+                fn spin(n: int) -> int {
+                    let i: int = 0;
+                    while i < n { i += 1; }
+                    return i;
+                }
+                fn main() -> int { return spin(100000); }
+            }
+        """)
+        self.assertNotIn("control_wait", opcodes(proj))
+
+    def test_normal_while_loop_still_yields(self):
+        proj = project("""
+            sprite Main {
+                fn spin(n: int) -> int {
+                    let i: int = 0;
+                    while i < n { i += 1; }
+                    return i;
+                }
+                fn main() -> int { return spin(100000); }
+            }
+        """)
+        self.assertIn("control_wait", opcodes(proj))
+
+    def test_noyield_range_loop_has_no_wait(self):
+        proj = project("""
+            sprite Main {
+                @noyield
+                fn sum(n: int) -> int {
+                    let total: int = 0;
+                    for i in 0..n { total += i; }
+                    return total;
+                }
+                fn main() -> int { return sum(100000); }
+            }
+        """)
+        self.assertNotIn("control_wait", opcodes(proj))
+
+    def test_unwarp_and_noyield_is_an_error(self):
+        with self.assertRaises(Exception):
+            build("""
+                sprite Main {
+                    @unwarp
+                    @noyield
+                    fn main() -> int { return 0; }
+                }
+            """)
