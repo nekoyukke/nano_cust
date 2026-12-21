@@ -116,6 +116,7 @@ class SB3Emitter:
             for function in sprite.func:
                 if function in self.cross_sprite_functions:
                     max_args = max(max_args, len(function.params))
+        self.cross_arg_count = max_args
         for name in ([] if self.flattened or not self.cross_sprite_functions else ["__nc_cross_return_value__", *[
             f"__nc_cross_arg_{index}__" for index in range(max_args)
         ]]):
@@ -128,6 +129,11 @@ class SB3Emitter:
             f"__nc_cross_arg_{index}_stack__" for index in range(max_args)
         ]]):
             self.global_lists[name] = self.new_id("gl")
+        # Stage-level transfer lists for cross-sprite list arguments and
+        # list return values (see IRGen._build_cross_handler_blocks).
+        if not self.flattened:
+            for list_info in module.global_lists:
+                self.global_lists[list_info.list_name] = self.new_id("gl")
         for function, sprite_index in self.function_owner.items():
             if self.flattened or function not in self.cross_sprite_functions:
                 continue
@@ -200,7 +206,10 @@ class SB3Emitter:
             return callees
 
         for sprite in self.sprites:
-            pending.extend(called_by(sprite.init))
+            for callee in called_by(sprite.init):
+                if callee not in live:
+                    live.add(callee)
+                    pending.append(callee)
         while pending:
             function = pending.pop()
             for callee in called_by(function.instr):
@@ -262,6 +271,8 @@ class SB3Emitter:
 
         for function in self.live_functions:
             collect(function.instr)
+            collect(function.cross_pre)
+            collect(function.cross_post)
         for sprite in self.sprites:
             collect(sprite.init)
 
@@ -293,6 +304,8 @@ class SB3Emitter:
 
         for function in self.live_functions:
             prune(function.instr)
+            prune(function.cross_pre)
+            prune(function.cross_post)
         for sprite in self.sprites:
             prune(sprite.init)
 
@@ -308,6 +321,20 @@ class SB3Emitter:
             elif isinstance(instruction, While):
                 callees.extend(self._called_functions(instruction.body))
         return callees
+
+    def _assigned_variables(self, block: Block) -> set[int]:
+        """Ids of variables stored to anywhere in a block (Move targets)."""
+        assigned: set[int] = set()
+        for instruction in block.instr:
+            if isinstance(instruction, Move):
+                assigned.add(id(instruction.result))
+            elif isinstance(instruction, Branch):
+                assigned |= self._assigned_variables(instruction.true_label)
+                if instruction.false_label is not None:
+                    assigned |= self._assigned_variables(instruction.false_label)
+            elif isinstance(instruction, While):
+                assigned |= self._assigned_variables(instruction.body)
+        return assigned
 
     def find_cyclic_functions(self) -> set[Function]:
         """Functions that can be re-entered while suspended (recursion)."""
@@ -353,6 +380,8 @@ class SB3Emitter:
 
         for function in self.live_functions:
             count_reads(function.instr)
+            count_reads(function.cross_pre)
+            count_reads(function.cross_post)
         for sprite in self.sprites:
             count_reads(sprite.init)
 
@@ -384,6 +413,8 @@ class SB3Emitter:
 
         for function in self.live_functions:
             fold(function.instr)
+            fold(function.cross_pre)
+            fold(function.cross_post)
         for sprite in self.sprites:
             fold(sprite.init)
 
@@ -490,6 +521,8 @@ class SB3Emitter:
         return self.variable_ids[id(variable)]
 
     def list_id(self, list_info: ListInfo) -> str:
+        if list_info.is_global:
+            return self.global_lists[list_info.list_name]
         return self.list_ids[id(list_info)]
 
     def variable_reporter(self, variable: Variable, parent: str | None = None) -> str:
@@ -854,16 +887,20 @@ class SB3Emitter:
         preserve(instructions)
         instructions = copy.deepcopy(instructions, memo)
         body_has_call = bool(self._called_functions(Block(instructions)))
-        stored_variables = {
-            id(instruction.result)
-            for instruction in instructions
-            if isinstance(instruction, Move)
-        }
+        stored_variables = self._assigned_variables(Block(instructions))
         substitutions: dict[int, Expr] = {}
         first: str | None = None
         previous: str | None = None
         for parameter, value in zip(call.callee.params, call.params):
             if isinstance(value, VariableExpr) and value.value is parameter:
+                continue
+            # A parameter the body assigns to must keep its cell: reads
+            # after the store have to see the stored value, not the
+            # caller's argument substituted in.
+            if id(parameter) in stored_variables:
+                assignment = self.emit_statement(Move(parameter, value), parent)
+                if assignment is not None:
+                    first, previous = self.link(first, previous, assignment)
                 continue
             if isinstance(value, ImmExpr) or (
                 isinstance(value, VariableExpr)
@@ -1012,7 +1049,7 @@ class SB3Emitter:
             self.global_reporter("__nc_cross_return_value__"),
             parent,
         ))
-        for index in range(len(self.global_lists) - 1):
+        for index in range(self.cross_arg_count):
             name = f"__nc_cross_arg_{index}__"
             append(self.push_global_list(
                 f"__nc_cross_arg_{index}_stack__", self.global_reporter(name), parent
@@ -1031,7 +1068,7 @@ class SB3Emitter:
         }
         self.reporter_input(restore, "VALUE", self.global_reporter("__nc_cross_return_value__"))
         append(restore)
-        for index in reversed(range(len(self.global_lists) - 1)):
+        for index in reversed(range(self.cross_arg_count)):
             name = f"__nc_cross_arg_{index}__"
             append(self.set_global(
                 name, self.global_list_last(f"__nc_cross_arg_{index}_stack__"), parent
@@ -1071,7 +1108,17 @@ class SB3Emitter:
                 self.variable_reporter(self.current_return_value),
                 hat,
             ),
-            call,
+        ]
+        # List arguments arrive in global transfer lists; copy them
+        # into the parameter lists before the call and back out after.
+        pre_first = self.emit_statements(function.cross_pre.instr, hat)
+        if pre_first is not None:
+            sequence.append(pre_first)
+        sequence.append(call)
+        post_first = self.emit_statements(function.cross_post.instr, hat)
+        if post_first is not None:
+            sequence.append(post_first)
+        sequence += [
             copy_result,
             self.set_internal_variable(
                 self.current_return_value.name,
@@ -1383,13 +1430,41 @@ class SB3Emitter:
         old_function = self.current_function
         old_arguments = self.argument_variables
         self.current_function = function
-        self.argument_variables = {id(parameter) for parameter in function.params}
+        # A parameter the body assigns to cannot be read through the
+        # argument reporter: the reporter always yields the caller's
+        # original value, so stores would be invisible to later reads
+        # (this silently broke e.g. sorting vertices by swapping
+        # parameters).  Such parameters are copied into their sprite
+        # variable cell at entry and read from the cell instead.
+        assigned = self._assigned_variables(function.instr)
+        materialized = [
+            parameter for parameter in function.params
+            if id(parameter) in assigned
+        ]
+        self.argument_variables = {
+            id(parameter) for parameter in function.params
+        } - {id(parameter) for parameter in materialized}
         instructions = function.instr.instr
         if instructions and isinstance(instructions[-1], Return):
             # A trailing return only sets the return flag; nothing runs
             # after it, so the store is dead.
             instructions = instructions[:-1]
-        first = self.emit_statements(instructions, definition)
+        first: str | None = None
+        previous: str | None = None
+        for parameter in materialized:
+            reporter = self.block(
+                "argument_reporter_string_number", parent=definition
+            )
+            self.blocks[reporter]["fields"] = {"VALUE": [parameter.name, None]}
+            copy = self.block("data_setvariableto", parent=definition)
+            self.blocks[copy]["fields"] = {
+                "VARIABLE": [parameter.name, self.variable_id(parameter)]
+            }
+            self.reporter_input(copy, "VALUE", reporter)
+            first, previous = self.link(first, previous, copy)
+        body_first = self.emit_statements(instructions, definition)
+        if body_first is not None:
+            first, previous = self.link(first, previous, body_first)
         self.blocks[definition]["next"] = first
         self.current_function = old_function
         self.argument_variables = old_arguments

@@ -572,3 +572,100 @@ class NoyieldTests(unittest.TestCase):
             and item.value.value is bounds[0]
         ]
         self.assertTrue(pushes)
+
+
+class ParamAssignmentTests(unittest.TestCase):
+    """Assigning to a parameter must be visible to later reads.
+
+    Regression: parameter reads were always emitted as argument
+    reporters (the caller's original value), so stores to the
+    parameter cell were silently ignored.  Sorting triangle vertices
+    by swapping parameters in the 3D demo rendered garbage.
+    """
+
+    def blocks(self, source: str) -> list[dict]:
+        proj = project(source)
+        return [
+            block
+            for target in proj["targets"]
+            for block in target["blocks"].values()
+        ]
+
+    def test_assigned_parameter_is_materialized(self):
+        blocks = self.blocks("""
+            sprite Main {
+                let total: number = 0;
+                fn sort2(a: number, b: number) -> number {
+                    let t: number = 0;
+                    if a > b { t = a; a = b; b = t; }
+                    return a * 10 + b;
+                }
+                fn main() -> int {
+                    total = sort2(3, 1) + sort2(2, 5);
+                    return 0;
+                }
+            }
+        """)
+        # Entry copies: one setvariableto per assigned parameter, fed by
+        # an argument reporter.  No other argument reporters may remain
+        # for a/b, or reads would see the pre-swap values.
+        reporters = [
+            b for b in blocks
+            if b["opcode"] == "argument_reporter_string_number"
+        ]
+        self.assertEqual(len(reporters), 2)
+        param_reads = [
+            b for b in blocks
+            if b["opcode"] == "data_variable"
+            and ".__at__." in b["fields"]["VARIABLE"][0]
+        ]
+        self.assertTrue(param_reads)
+
+    def test_unassigned_parameter_stays_reporter(self):
+        blocks = self.blocks("""
+            sprite Main {
+                let total: number = 0;
+                fn add(a: number, b: number) -> number {
+                    return a + b;
+                }
+                fn main() -> int {
+                    total = add(1, 2) + add(3, 4);
+                    return 0;
+                }
+            }
+        """)
+        reporters = [
+            b for b in blocks
+            if b["opcode"] == "argument_reporter_string_number"
+        ]
+        self.assertEqual(len(reporters), 2)
+        param_reads = [
+            b for b in blocks
+            if b["opcode"] == "data_variable"
+            and ".__at__." in b["fields"]["VARIABLE"][0]
+        ]
+        self.assertEqual(param_reads, [])
+
+    def test_inline_assigned_parameter_not_substituted(self):
+        # Single call site with constant arguments would normally be
+        # inlined with substitution; an assigned parameter must keep
+        # its cell so the store is observed.
+        blocks = self.blocks("""
+            sprite Main {
+                let total: number = 0;
+                fn bump(a: number) -> number {
+                    a += 10;
+                    return a;
+                }
+                fn main() -> int {
+                    total = bump(5);
+                    return 0;
+                }
+            }
+        """)
+        param_reads = [
+            b for b in blocks
+            if b["opcode"] == "data_variable"
+            and ".__at__." in b["fields"]["VARIABLE"][0]
+        ]
+        self.assertTrue(param_reads)

@@ -68,6 +68,21 @@ class IRGenerator:
         self.current_addr: Variable | None = None
         self.current_annotations: set[str] = set()
         self.sprite_positions: dict[symbol.SpriteSymbol, int] = {}
+        # Global transfer lists for cross-sprite list arguments, keyed
+        # by parameter index, plus one for a list return value.  These
+        # survive across sprites (unlike per-sprite storage).
+        self.transfer_lists: dict[int, ListInfo] = {}
+        self.return_transfer_list: ListInfo | None = None
+        # Lists whose contents a recursive frame must preserve, per
+        # (function, sprite): locals, list parameters, and lists
+        # generated while lowering the body (for-in copies).
+        self.function_saved_lists: dict[
+            tuple[symbol.FunctionSymbol, int], list[ListInfo]
+        ] = {}
+        self.generated_lists: dict[
+            tuple[symbol.FunctionSymbol, int], list[ListInfo]
+        ] = {}
+        self.list_chains: dict[int, list[ListInfo]] = {}
         # sprite整理
         self.sprite: list[Sprite] = []
         # spriteの今のindex
@@ -115,6 +130,11 @@ class IRGenerator:
         # over this registry.
         self.list_handle_numbers: dict[int, ListInfo] = {}
         self.list_handle_number_of: dict[int, int] = {}
+        # Stack of objects under construction: (class, handle temp).
+        # While a class field initializer is being lowered, ``this`` and
+        # bare field references mean the new object, not the enclosing
+        # method's receiver.
+        self.constructing: list[tuple[symbol.ClassSymbol, Variable]] = []
 
     def new_variable(self, name:str, es:bool = False) -> Variable:
         """変数追加"""
@@ -130,7 +150,14 @@ class IRGenerator:
         if es:
             # nc is nano-cust
             name = "__nc_runtime__."+name
-        return ListInfo(name, nested)
+        list_info = ListInfo(name, nested)
+        if self.current_function_symbol is not None:
+            # A list created while lowering a body (a for-in copy) is
+            # activation-local in effect: a recursive call made while
+            # it is live must not clobber it.
+            key = (self.current_function_symbol, self.sprite_pos)
+            self.generated_lists.setdefault(key, []).append(list_info)
+        return list_info
 
     def reset_temp(self):
         """tempをリセット（stmt毎を想定）"""
@@ -289,7 +316,25 @@ class IRGenerator:
                     self.module.entry_point = function
                     break
         self._strip_uncaptured_return_stores()
+        self.module.global_lists = [
+            *self.transfer_lists.values(),
+            *([self.return_transfer_list] if self.return_transfer_list else []),
+        ]
         return self.module
+
+    def transfer_list(self, index: int) -> ListInfo:
+        if index not in self.transfer_lists:
+            self.transfer_lists[index] = ListInfo(
+                f"__nc_cross_list_arg_{index}__", None, True
+            )
+        return self.transfer_lists[index]
+
+    def return_list(self) -> ListInfo:
+        if self.return_transfer_list is None:
+            self.return_transfer_list = ListInfo(
+                "__nc_cross_list_return__", None, True
+            )
+        return self.return_transfer_list
 
     def _strip_uncaptured_return_stores(self) -> None:
         """Drop ``return_value = expr`` when nobody reads the result.
@@ -426,6 +471,43 @@ class IRGenerator:
             function: self._called_functions_in_stmt(node.body) & functions.keys()
             for function, node in functions.items()
         }
+        # A ``new`` also runs the class's field initializers, so calls in
+        # them are edges from every function that constructs the class.
+        # Without this, h -> new K -> initializer -> f -> h would look
+        # acyclic and h's frame would not be saved across the call.
+        initializer_callees: dict[str, set[symbol.FunctionSymbol]] = {}
+        for node in self.program.instr:
+            if isinstance(node, stmt.ClassDeclStmt):
+                called: set[symbol.FunctionSymbol] = set()
+                for member in node.member:
+                    if member.left is not None:
+                        called.update(
+                            self._called_functions_in_expr(member.left)
+                        )
+                initializer_callees[node.name.ident] = (
+                    called & functions.keys()
+                )
+
+        def constructed_classes(node: object) -> set[str]:
+            found: set[str] = set()
+            if isinstance(node, expr.NewExpr) and isinstance(
+                node.types, base.UserDef_TypeDef
+            ):
+                found.add(node.types.name)
+            get_child = getattr(node, "get_child", None)
+            if get_child is not None:
+                for child in get_child():
+                    found.update(constructed_classes(child))
+            elif isinstance(node, list):
+                for child in node:
+                    found.update(constructed_classes(child))
+            return found
+
+        for function, node in functions.items():
+            for class_name in constructed_classes(node.body):
+                graph[function].update(
+                    initializer_callees.get(class_name, set())
+                )
         self.call_graph = graph
         self.leaf_functions = {
             function for function, callees in graph.items() if not callees
@@ -495,6 +577,8 @@ class IRGenerator:
         # これにより再帰・前方参照を直接Function参照として表現できる。
         funcs = [self.declare_function(i) for i in function_nodes]
         self._prematerialize_list_storage(function_nodes)
+        self._register_saved_lists(function_nodes)
+        self._build_cross_handler_blocks(node, funcs)
         # Sprite field initializers become the sprite's init block.  The
         # emitter runs Main's init before main, and every other sprite's
         # init through a broadcast-and-wait before main starts, so fields
@@ -548,6 +632,118 @@ class IRGenerator:
                     walk(child)
         for function_node in function_nodes:
             walk(function_node.body)
+
+    def _register_saved_lists(
+        self, function_nodes: list[stmt.FunctionDeclStmt]
+    ) -> None:
+        """Lists whose contents a recursive frame must preserve.
+
+        Local lists and list parameters are activation-local in effect
+        but live in sprite-wide Scratch lists, so a recursive call that
+        declares or receives its own would otherwise destroy the
+        caller's contents.  Sprite fields and object field lists are
+        deliberately excluded: their sharing (including the observed
+        rollback of scalar sprite fields) is existing semantics.
+        """
+        for function_node in function_nodes:
+            function_symbol = self._function_symbol(function_node)
+            saved: list[ListInfo] = []
+            seen: set[int] = set()
+
+            def add(list_info: ListInfo) -> None:
+                for item in self.list_chains.get(id(list_info), [list_info]):
+                    if id(item) not in seen:
+                        seen.add(id(item))
+                        saved.append(item)
+
+            for parameter in function_symbol.parms:
+                if parameter in self.list_parameters:
+                    add(self.list_parameters[parameter])
+
+            def walk(node: object) -> None:
+                if (
+                    isinstance(node, stmt.VariableDeclStmt)
+                    and isinstance(node.tp, type.ListType)
+                    and node.name.sym is not None
+                ):
+                    storage = self.get_val_list(node.name.sym)
+                    if isinstance(storage, ListInfo):
+                        add(storage)
+                get_child = getattr(node, "get_child", None)
+                if get_child is not None:
+                    for child in get_child():
+                        walk(child)
+
+            walk(function_node.body)
+            key = (function_symbol, self.sprite_pos)
+            self.function_saved_lists[key] = saved
+
+    def _build_cross_handler_blocks(
+        self, node: stmt.SpriteDeclStmt, funcs: list[Function]
+    ) -> None:
+        """Copy-in/copy-out blocks for cross-sprite list arguments.
+
+        The caller copies each list argument into a global (stage)
+        transfer list before broadcasting; the handler copies it into
+        the parameter list, and copies it back afterwards so mutations
+        reach the caller, mirroring same-sprite copy-in/copy-out.  A
+        list return value travels back through its own transfer list.
+        Nested lists transfer only their outer level (inner elements
+        are handle numbers from the callee sprite's registry).
+        """
+        sprite_functions = {
+            self._function_symbol(function_node)
+            for function_node in node.functions
+        }
+        for function in funcs:
+            function_symbol = self.function_symbols[function]
+            if function_symbol not in sprite_functions:
+                continue
+            list_params = [
+                (index, parameter)
+                for index, parameter in enumerate(function_symbol.parms)
+                if parameter in self.list_parameters
+            ]
+            function_type = self.ctx.func_type.get(function_symbol)
+            returns_list = (
+                function_type is not None
+                and isinstance(function_type.ret, type.ListType)
+            )
+            if not list_params and not returns_list:
+                continue
+            old_symbol = self.current_function_symbol
+            old_annotations = self.current_annotations
+            self.current_function_symbol = function_symbol
+            self.current_annotations = set(function.annotations)
+            self.temp_pos = 0
+            self.temp_floor = 0
+            pre: list[Stmt] = []
+            post: list[Stmt] = []
+            for index, parameter in list_params:
+                destination = self.list_parameters[parameter]
+                pre.extend(self.copy_list(
+                    self.transfer_list(index), destination
+                ))
+                handle = self.list_handles.get(id(destination))
+                number = self.list_handle_number_of.get(id(destination))
+                if handle is not None and number is not None:
+                    pre.append(Move(handle, ImmExpr(Number(number))))
+                post.extend(self.copy_list(
+                    destination, self.transfer_list(index)
+                ))
+            if returns_list:
+                destination = self.return_list()
+                post.append(ListReset(destination))
+                post.extend(self.dispatch_on_handle(
+                    VariableExpr(self.return_value),
+                    lambda candidate, destination=destination: self.copy_list(
+                        candidate, destination
+                    ),
+                ))
+            function.cross_pre = Block(pre)
+            function.cross_post = Block(post)
+            self.current_function_symbol = old_symbol
+            self.current_annotations = old_annotations
 
     def _prune_unread_field_pushes(self, funcs: list[Function]) -> None:
         """Drop default-value pushes for fields nobody ever reads.
@@ -697,13 +893,16 @@ class IRGenerator:
             self.next_list_handle += 1
             self.list_handle_numbers[number] = current_list
             self.list_handle_number_of[id(current_list)] = number
+        chain = [current_list]
         current_name = f"{name}.__inner__"
         current_tp = tp.element
         while isinstance(current_tp, type.ListType):
             current_list = self.new_list(current_name, current_list)
             self.sprite[self.sprite_pos].lists.append(current_list)
+            chain.append(current_list)
             current_name = f"{current_name}.__inner__"
             current_tp = current_tp.element
+        self.list_chains[id(chain[0])] = chain
 
     def _storage_name(self, item: symbol.VariableSymbol | symbol.MemberSymbol | str | symbol.MethodSymbol | symbol.ArgsSymbol) -> str:
         """ストレージ名を生成"""
@@ -743,6 +942,14 @@ class IRGenerator:
                 handle = self.new_variable(self._storage_name(p) + ".__handle__")
                 self.list_handles[id(list_param)] = handle
                 self.sprite[self.sprite_pos].variables.append(handle)
+                # Register the parameter list itself for handle dispatch:
+                # a cross-sprite call fills it through the global
+                # transfer list and stamps this number as its handle, so
+                # passing it onward or returning it dispatches here.
+                number = self.next_list_handle
+                self.next_list_handle += 1
+                self.list_handle_numbers[number] = list_param
+                self.list_handle_number_of[id(list_param)] = number
         hidden_this = hidden_addr = False
         if isinstance(node.name.sym, symbol.MethodSymbol):
             hidden_this, hidden_addr = self.method_needs.get(sym, (False, False))
@@ -803,11 +1010,17 @@ class IRGenerator:
     def visit_stmt_entry(self, node:stmt.Stmt) -> Block:
         """Blockを返す、entry関数"""
         if isinstance(node, stmt.BlockStmt):
-            return Block([
-                ir_stmt
-                for ast_stmt in node.instr
-                for ir_stmt in self.visit_stmt(ast_stmt)
-            ])
+            instructions: list[Stmt] = []
+            for ast_stmt in node.instr:
+                instructions.extend(self.visit_stmt(ast_stmt))
+                if isinstance(ast_stmt, stmt.ReturnStmt):
+                    # Everything after a return in the same block is
+                    # unreachable.  It is still resolved (so name/type
+                    # errors there are reported), but never generated:
+                    # generating it used to let a second return overwrite
+                    # the first one's value.
+                    break
+            return Block(instructions)
         body = self.visit_stmt(node)
         if isinstance(body, Block):
             return body
@@ -1027,9 +1240,7 @@ class IRGenerator:
                 if isinstance(node.expr, expr.CallExpr):
                     if self.call_is_pure(node.expr):
                         return []
-                    left = self.visit_expr(node.expr, discard_result=True)
-                    return left.stmt
-                left = self.visit_expr(node.expr)
+                left = self.visit_expr(node.expr, discard_result=True)
                 # The value is discarded; expression trees are pure reporters
                 # (calls are materialized in preceding statements), so no
                 # store to a trash cell is needed.
@@ -1065,7 +1276,13 @@ class IRGenerator:
                 yield_init, yield_check = self.yield_check()
                 with self.reserve_temps():
                     body = self.visit_stmt_entry(node.loop)
-                body.instr = [*yield_check, *body.instr]
+                # The condition's lowering statements (calls, list
+                # transfers, short-circuit branches) must run again after
+                # every iteration, not just once before the loop: a
+                # condition like ``while bump() < 3`` otherwise reads the
+                # first call's result forever.  The repeat-until test at
+                # the top reads the cell the re-evaluation just wrote.
+                body.instr = [*yield_check, *body.instr, *condition.stmt]
                 return [*condition.stmt, *yield_init,
                         While(condition.exp, body)]
             case stmt.ForEachStmt():
@@ -1215,6 +1432,8 @@ class IRGenerator:
         return cell
 
     def this_expr(self) -> Expr:
+        if self.constructing:
+            return VariableExpr(self.constructing[-1][1])
         if self.current_this is not None:
             return VariableExpr(self.current_this)
         return ImmExpr(Number(0))
@@ -1227,12 +1446,16 @@ class IRGenerator:
         ``- 1`` in the zero-based IR index), and with a single class it
         is simply the object handle itself.
         """
+        if self.constructing:
+            return self.address_of(VariableExpr(self.constructing[-1][1]))
         if self.current_addr is not None:
             return VariableExpr(self.current_addr)
         return ImmExpr(Number(0))
 
     def field_index_expr(self) -> Expr:
         """Zero-based IR index of this object's fields."""
+        if self.constructing:
+            return Sub(self.addr_expr(), ImmExpr(Number(1)))
         if self.current_addr is not None:
             return Sub(VariableExpr(self.current_addr), ImmExpr(Number(1)))
         return ImmExpr(Number(0))
@@ -1395,11 +1618,76 @@ class IRGenerator:
             ],
         )
 
+    def _constant_bool(self, value: Expr) -> bool | None:
+        """The compile-time value of a boolean expression, if known."""
+        if isinstance(value, ImmExpr) and isinstance(value.value, Number):
+            return bool(value.value.value)
+        if (
+            isinstance(value, Eq)
+            and isinstance(value.left, ImmExpr)
+            and isinstance(value.left.value, Number)
+            and isinstance(value.right, ImmExpr)
+            and isinstance(value.right.value, Number)
+        ):
+            return value.left.value.value == value.right.value.value
+        return None
+
+    def _visit_logic_expr(self, node: expr.BinaryExpr) -> Expr_Result:
+        """``&&`` / ``||`` with short-circuit evaluation.
+
+        The right operand's lowering statements (calls and other side
+        effects) run only when the left operand does not already decide
+        the result, matching the usual language semantics: a guard like
+        ``i < xs.length() && xs[i] > 0`` and ``false && f()`` never call
+        or index on the right.  When the right side is a pure reporter
+        with no statements, the plain Scratch and/or block is kept, so
+        ordinary conditions cost exactly what they did before.
+        """
+        is_and = node.op is expr.BinaryKind.LOGIC_AND
+        left = self.as_bool(self.visit_expr(node.left))
+        assert isinstance(left.exp, BoolExpr)
+        constant = self._constant_bool(left.exp)
+        if constant is not None and constant != is_and:
+            # false && _ / true || _: decided without touching the right.
+            return Expr_Result(
+                ImmExpr(Number(1 if constant else 0)), left.stmt
+            )
+        right = self.as_bool(self.visit_expr(node.right))
+        assert isinstance(right.exp, BoolExpr)
+        if constant is not None:
+            # true && r / false || r is just r.
+            return Expr_Result(right.exp, [*left.stmt, *right.stmt])
+        if not right.stmt and self._is_pure(right.exp):
+            combined = (
+                And(left.exp, right.exp) if is_and
+                else Or(left.exp, right.exp)
+            )
+            return Expr_Result(combined, left.stmt)
+        cell = self.new_cell("logic")
+        guard = left.exp if is_and else Not(left.exp)
+        return Expr_Result(
+            Truthy(VariableExpr(cell)),
+            [
+                *left.stmt,
+                Move(cell, ImmExpr(Number(0 if is_and else 1))),
+                Branch(
+                    guard,
+                    Block([
+                        *right.stmt,
+                        Move(cell, Add(right.exp, ImmExpr(Number(0)))),
+                    ]),
+                    None,
+                ),
+            ],
+        )
+
     def visit_expr(self, node:expr.Expr, *, discard_result: bool = False) -> Expr_Result:
         """exprを返す関数。"""
         match node:
             # 二項演算・単項演算・論理・代入
             case expr.BinaryExpr():
+                if node.op in (expr.BinaryKind.LOGIC_AND, expr.BinaryKind.LOGIC_OR):
+                    return self._visit_logic_expr(node)
                 left = self.visit_expr(node.left)
                 right = self.visit_expr(node.right)
                 statements = [*left.stmt, *right.stmt]
@@ -1436,16 +1724,8 @@ class IRGenerator:
                     case expr.BinaryKind.MOD:
                         value = self.fold_numbers(left.exp, right.exp, lambda a, b: a % b if b else None)
                         return Expr_Result(value or Mod(left.exp, right.exp), statements)
-                    case expr.BinaryKind.LOGIC_AND:
-                        left = self.as_bool(left)
-                        right = self.as_bool(right)
-                        assert isinstance(left.exp, BoolExpr) and isinstance(right.exp, BoolExpr)
-                        return Expr_Result(And(left.exp, right.exp), [*left.stmt, *right.stmt])
-                    case expr.BinaryKind.LOGIC_OR:
-                        left = self.as_bool(left)
-                        right = self.as_bool(right)
-                        assert isinstance(left.exp, BoolExpr) and isinstance(right.exp, BoolExpr)
-                        return Expr_Result(Or(left.exp, right.exp), [*left.stmt, *right.stmt])
+                    case _:
+                        raise ValueError(f"unknown binary operator: {node.op}")
             case expr.LogicExpr():
                 left = self.visit_expr(node.left)
                 right = self.visit_expr(node.right)
@@ -1476,7 +1756,7 @@ class IRGenerator:
                     return Expr_Result(ImmExpr(Number(-operand.exp.value.value)), operand.stmt)
                 return Expr_Result(Sub(ImmExpr(Number(0)), operand.exp), operand.stmt)
             case expr.AssignExpr():
-                return self.visit_assign_expr(node)
+                return self.visit_assign_expr(node, discard_result=discard_result)
             
             # 変数・呼び出し
             case expr.Variable():
@@ -1532,10 +1812,24 @@ class IRGenerator:
                     if not isinstance(node.call.expr, expr.Variable) or not isinstance(node.call.expr.sym, symbol.SpriteSymbol):
                         raise TypeError("sprite function call requires a sprite receiver")
                     target_sprite = self.sprite_positions[node.call.expr.sym]
+                    if target_sprite == self.sprite_pos:
+                        transfers = self.list_argument_transfers(
+                            node.call.member.sym, node.args, values
+                        )
+                    else:
+                        # Caller and callee cannot reference each other's
+                        # sprite lists, so list arguments travel through
+                        # global transfer lists (the handler copies them
+                        # into the parameter lists and back).
+                        transfers = self.list_argument_transfers(
+                            node.call.member.sym, node.args, values,
+                            cross_sprite=True,
+                        )
                     return self.emit_call(
                         self.get_function(node.call.member.sym, target_sprite),
                         self._normalize_call_arguments(node.call.member.sym, values),
                         preceding,
+                        list_transfers=transfers,
                         capture_result=not discard_result,
                     )
                 if isinstance(node.call, expr.MemberExpr) and node.call.member.ident in {
@@ -1679,6 +1973,35 @@ class IRGenerator:
                     if not isinstance(field, ListInfo):
                         raise TypeError("object field storage must be a Scratch list")
                     instructions.append(ListPush(field, default))
+                # Field initializers run at ``new`` time, in declaration
+                # order, after every field has its default slot.  An
+                # initializer may read other fields of the new object
+                # (earlier ones already initialized, later ones still at
+                # their defaults), call methods on it, use builtins, and
+                # create further objects.  Sprite functions and sprite
+                # fields are not in scope in a class body, so referencing
+                # them is an ordinary unresolved-name error.
+                self.constructing.append((cls, result))
+                try:
+                    for member in cls.member:
+                        declaration = member.val.decl
+                        if not isinstance(
+                            declaration, stmt.VariableDeclStmt
+                        ) or declaration.left is None:
+                            continue
+                        initial = self.visit_expr(declaration.left)
+                        field = self.get_val_list(member)
+                        assert isinstance(field, ListInfo)
+                        instructions.extend(initial.stmt)
+                        instructions.append(ListSet(
+                            field,
+                            self.field_index_expr(),
+                            self.stored_value(
+                                initial.exp, self.ctx.member_type[member]
+                            ),
+                        ))
+                finally:
+                    self.constructing.pop()
                 return Expr_Result(VariableExpr(result), instructions)
             
             # 漏れ防止
@@ -1811,13 +2134,59 @@ class IRGenerator:
                     addr_value if addr_value is not None
                     else self.address_of(this_value)
                 )
-        capture: list[Stmt] = (
-            [Move(result, VariableExpr(self.return_value))]
-            if result is not None else []
-        )
+        # A list returned from another sprite travels through the
+        # global return transfer list into a fresh caller-side list;
+        # the result is that list's handle.
+        cross_return_type = None
+        if (
+            callee_owner != self.sprite_pos
+            and callee_symbol is not None
+            and capture_result
+        ):
+            callee_type = self.ctx.func_type.get(callee_symbol)
+            if callee_type is not None and isinstance(
+                callee_type.ret, type.ListType
+            ):
+                cross_return_type = callee_type.ret
+        # Lists a recursive frame must preserve, decided before this
+        # call creates any lists of its own.
+        saved_lists: list[ListInfo] = []
+        if not light and self.current_function_symbol is not None:
+            key = (self.current_function_symbol, self.sprite_pos)
+            seen: set[int] = set()
+            for list_info in [
+                *self.function_saved_lists.get(key, []),
+                *self.generated_lists.get(key, []),
+            ]:
+                if id(list_info) not in seen and not list_info.is_global:
+                    seen.add(id(list_info))
+                    saved_lists.append(list_info)
+        if result is not None and cross_return_type is not None:
+            destination_name = f"__nc_cross_return_{self.count + 1}"
+            self._create_nested_lists(
+                destination_name, cross_return_type, destination_name
+            )
+            destination = self.sprite_list[destination_name]
+            number = self.list_handle_number_of[id(destination)]
+            capture: list[Stmt] = [
+                *self.copy_list(self.return_list(), destination),
+                Move(result, ImmExpr(Number(number))),
+            ]
+        else:
+            capture = (
+                [Move(result, VariableExpr(self.return_value))]
+                if result is not None else []
+            )
         list_transfers = list_transfers or []
         copy_in: list[Stmt] = []
         copy_out: list[Stmt] = []
+        # For a frame call, copy-out is split around the frame restore:
+        # snapshot the callee's final parameter contents first, restore
+        # the caller's lists, then write the snapshot back to the
+        # argument.  Restoring after a plain copy-out would undo the
+        # mutations copy-in/copy-out promises to reflect.
+        copy_out_snapshot: list[Stmt] = []
+        copy_out_final: list[Stmt] = []
         for source, destination, handle, setup in list_transfers:
             destination_handle = self.list_handles.get(id(destination))
             copy_in.extend(setup)
@@ -1834,16 +2203,36 @@ class IRGenerator:
                 ))
             if destination_handle is not None:
                 copy_in.append(Move(destination_handle, handle))
-            if source is not None:
-                if source is not destination:
-                    copy_out.extend(self.copy_list(destination, source))
+            if light:
+                if source is not None:
+                    if source is not destination:
+                        copy_out.extend(self.copy_list(destination, source))
+                else:
+                    copy_out.extend(self.dispatch_on_handle(
+                        handle,
+                        lambda candidate, destination=destination: self.copy_list(
+                            destination, candidate
+                        ),
+                    ))
             else:
-                copy_out.extend(self.dispatch_on_handle(
-                    handle,
-                    lambda candidate, destination=destination: self.copy_list(
-                        destination, candidate
-                    ),
-                ))
+                snapshot = self.new_list(
+                    f"copy_out_{self.count + 1}", None, True
+                )
+                self.sprite[self.sprite_pos].lists.append(snapshot)
+                copy_out_snapshot.extend(
+                    self.copy_list(destination, snapshot)
+                )
+                if source is not None:
+                    copy_out_final.extend(
+                        self.copy_list(snapshot, source)
+                    )
+                else:
+                    copy_out_final.extend(self.dispatch_on_handle(
+                        handle,
+                        lambda candidate, snapshot=snapshot: self.copy_list(
+                            snapshot, candidate
+                        ),
+                    ))
         if light:
             instructions: list[Stmt] = [
                 *preceding,
@@ -1857,8 +2246,18 @@ class IRGenerator:
                 VariableExpr(result) if result is not None else ImmExpr(Number(0)),
                 instructions,
             )
-        # Scratch variables are sprite-wide.  Save the caller's scalar
-        # variables so recursive/re-entrant calls cannot overwrite them.
+        # Scratch variables and lists are sprite-wide.  Save the
+        # caller's scalar variables and activation-local lists so
+        # recursive/re-entrant calls cannot overwrite them.  Sprite
+        # fields are saved as scalars (their existing rollback
+        # behaviour); sprite field lists and object field lists are
+        # shared and deliberately not saved.
+        list_saves: list[Stmt] = []
+        list_restores: list[Stmt] = []
+        for list_info in saved_lists:
+            list_saves.extend(self._save_list_contents(list_info))
+        for list_info in reversed(saved_lists):
+            list_restores.extend(self._restore_list_contents(list_info))
         protected = {id(self.return_value)}
         if result is not None:
             protected.add(id(result))
@@ -1868,11 +2267,14 @@ class IRGenerator:
         ]
         instructions = [
             *preceding,
+            *[ListPush(self.Frame, VariableExpr(variable)) for variable in frame_variables],
+            *list_saves,
             *copy_in,
             *target_setup,
-            *[ListPush(self.Frame, VariableExpr(variable)) for variable in frame_variables],
             Call(callee, params),
             *capture,
+            *copy_out_snapshot,
+            *list_restores,
             *[
                 instruction
                 for variable in reversed(frame_variables)
@@ -1887,31 +2289,88 @@ class IRGenerator:
                     ),
                 )
             ],
-            *copy_out,
+            *copy_out_final,
         ]
         return Expr_Result(
             VariableExpr(result) if result is not None else ImmExpr(Number(0)),
             instructions,
         )
 
+    def _save_list_contents(self, list_info: ListInfo) -> list[Stmt]:
+        """Push a list's contents onto the Frame stack.
+
+        Items go on in reverse order with the length on top, so the
+        restore can pop them back in original order.
+        """
+        index = self.new_cell("frame_save_index")
+        yield_init, yield_check = self.yield_check()
+        return [
+            Move(index, Sub(ListLength(list_info), ImmExpr(Number(1)))),
+            *yield_init,
+            While(
+                Ge(VariableExpr(index), ImmExpr(Number(0))),
+                Block([
+                    *yield_check,
+                    ListPush(
+                        self.Frame,
+                        ListGet(list_info, VariableExpr(index)),
+                    ),
+                    Move(index, Sub(VariableExpr(index), ImmExpr(Number(1)))),
+                ]),
+            ),
+            ListPush(self.Frame, ListLength(list_info)),
+        ]
+
+    def _restore_list_contents(self, list_info: ListInfo) -> list[Stmt]:
+        """Pop list contents saved by _save_list_contents back in."""
+        bound = self.new_cell("frame_restore_bound")
+        index = self.new_cell("frame_restore_index")
+        yield_init, yield_check = self.yield_check()
+        last = Sub(ListLength(self.Frame), ImmExpr(Number(1)))
+        return [
+            Move(bound, ListGet(self.Frame, last)),
+            ListDelete(self.Frame, last),
+            ListReset(list_info),
+            Move(index, ImmExpr(Number(0))),
+            *yield_init,
+            While(
+                Lt(VariableExpr(index), VariableExpr(bound)),
+                Block([
+                    *yield_check,
+                    ListPush(list_info, ListGet(self.Frame, last)),
+                    ListDelete(self.Frame, last),
+                    Move(index, Add(VariableExpr(index), ImmExpr(Number(1)))),
+                ]),
+            ),
+        ]
+
     def list_argument_transfers(
         self,
         callee: symbol.FunctionSymbol,
         arguments: list[expr.Expr],
         values: list[Expr],
+        *,
+        cross_sprite: bool = False,
     ) -> list[tuple[ListInfo | None, ListInfo, Expr, list[Stmt]]]:
         """Copy-in/copy-out plan for each list parameter.
 
         A named list (including another function's list parameter, which is
         what used to crash) copies directly.  Any other list value -- a
         nested element, a for-in element, a call result -- copies through
-        handle dispatch, and mutations copy back the same way.
+        handle dispatch, and mutations copy back the same way.  For a
+        cross-sprite call the destination is the global transfer list
+        for that parameter index instead of the parameter list itself.
         """
         transfers: list[tuple[ListInfo | None, ListInfo, Expr, list[Stmt]]] = []
-        for parameter, argument, value in zip(callee.parms, arguments, values):
+        for index, (parameter, argument, value) in enumerate(
+            zip(callee.parms, arguments, values)
+        ):
             if not isinstance(self.ctx.args_type[parameter], type.ListType):
                 continue
-            destination = self.list_parameters[parameter]
+            destination = (
+                self.transfer_list(index) if cross_sprite
+                else self.list_parameters[parameter]
+            )
             concrete = self.concrete_list(argument)
             if concrete is not None:
                 handle = self.list_handles.get(id(concrete))
@@ -1982,7 +2441,29 @@ class IRGenerator:
         }
         return operations[node.op](current, right)
 
-    def visit_assign_expr(self, node:expr.AssignExpr) -> Expr_Result:
+    def _finish_assign(
+        self, value: Expr, preceding: list[Stmt], make_store, discard_result: bool
+    ) -> Expr_Result:
+        """Store an assignment's value and return the expression result.
+
+        When the result is used, the value is materialized into a temp
+        before the store.  Returning the value tree itself would let the
+        enclosing expression re-evaluate it after the store, so
+        ``push(x += 5)`` with x=1 pushed 11 (the tree ``x + 5`` read the
+        already-updated x) instead of 6.  A discarded assignment (the
+        usual statement form) keeps the single-store lowering.
+        """
+        if discard_result:
+            return Expr_Result(value, [*preceding, make_store(value)])
+        cell = self.get_temp()
+        return Expr_Result(
+            VariableExpr(cell),
+            [*preceding, Move(cell, value), make_store(VariableExpr(cell))],
+        )
+
+    def visit_assign_expr(
+        self, node:expr.AssignExpr, *, discard_result: bool = False
+    ) -> Expr_Result:
         compound = node.op is not expr.AssignKind.ASSIGN
         match node.left:
             case expr.Variable():
@@ -1998,9 +2479,10 @@ class IRGenerator:
                         self._compound_value(node, ListGet(field, address), right.exp)
                         if compound else self.stored_value(right.exp, self._left_type(node.left))
                     )
-                    return Expr_Result(
-                        value,
-                        [*right.stmt, ListSet(field, address, value)],
+                    return self._finish_assign(
+                        value, right.stmt,
+                        lambda stored: ListSet(field, address, stored),
+                        discard_result,
                     )
                 target = self.get_val_list(node.left.sym)
                 if isinstance(target, ListInfo):
@@ -2010,9 +2492,13 @@ class IRGenerator:
                     self._compound_value(node, VariableExpr(target), right.exp)
                     if compound else self.stored_value(right.exp, self._left_type(node.left))
                 )
-                return Expr_Result(value, [*right.stmt, Move(target, value)])
+                return self._finish_assign(
+                    value, right.stmt,
+                    lambda stored: Move(target, stored),
+                    discard_result,
+                )
             case expr.IndexExpr():
-                return self.visit_index_assign(node)
+                return self.visit_index_assign(node, discard_result=discard_result)
             case expr.MemberExpr():
                 if not isinstance(node.left.member.sym, symbol.MemberSymbol):
                     raise NotImplementedError("only object field assignment is implemented")
@@ -2026,9 +2512,10 @@ class IRGenerator:
                         self._compound_value(node, ListGet(field, address), right.exp)
                         if compound else self.stored_value(right.exp, self._left_type(node.left))
                     )
-                    return Expr_Result(
-                        value,
-                        [*right.stmt, ListSet(field, address, value)],
+                    return self._finish_assign(
+                        value, right.stmt,
+                        lambda stored: ListSet(field, address, stored),
+                        discard_result,
                     )
                 object_id = self.visit_expr(node.left.expr)
                 # Capture the address before evaluating the right side, so
@@ -2041,19 +2528,22 @@ class IRGenerator:
                     self._compound_value(node, ListGet(field, address), right.exp)
                     if compound else self.stored_value(right.exp, self._left_type(node.left))
                 )
-                return Expr_Result(
+                return self._finish_assign(
                     value,
                     [
                         *object_id.stmt,
                         Move(address_cell, self.address_of(object_id.exp)),
                         *right.stmt,
-                        ListSet(field, address, value),
                     ],
+                    lambda stored: ListSet(field, address, stored),
+                    discard_result,
                 )
             case _:
                 raise NotImplementedError("only variables and list indexes are assignable")
 
-    def visit_index_assign(self, node: expr.AssignExpr) -> Expr_Result:
+    def visit_index_assign(
+        self, node: expr.AssignExpr, *, discard_result: bool = False
+    ) -> Expr_Result:
         assert isinstance(node.left, expr.IndexExpr)
         compound = node.op is not expr.AssignKind.ASSIGN
         concrete = self.concrete_list(node.left.expr)
@@ -2068,10 +2558,13 @@ class IRGenerator:
                 )
                 if compound else self.stored_value(right.exp, self._left_type(node.left))
             )
-            return Expr_Result(
+            return self._finish_assign(
                 value,
-                [*preceding, *right.stmt,
-                 ListSet(concrete, VariableExpr(index_cell), value)],
+                [*preceding, *right.stmt],
+                lambda stored: ListSet(
+                    concrete, VariableExpr(index_cell), stored
+                ),
+                discard_result,
             )
         # Dynamic receiver, e.g. xss[0][1] = value: dispatch on the handle.
         handle = self.list_handle_expr(node.left.expr)
@@ -2086,8 +2579,11 @@ class IRGenerator:
             branches.append(Branch(
                 Eq(handle.exp, ImmExpr(Number(number))),
                 Block([
-                    ListSet(candidate, VariableExpr(index_cell), value),
                     Move(result, value),
+                    ListSet(
+                        candidate, VariableExpr(index_cell),
+                        VariableExpr(result),
+                    ),
                 ]),
                 None,
             ))

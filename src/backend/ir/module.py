@@ -15,6 +15,12 @@ class Function():
     # Only the ones the body actually uses are present.
     hidden_this: bool = False
     hidden_addr: bool = False
+    # Statements the cross-sprite broadcast handler runs around the
+    # procedure call: copy list arguments from the global transfer
+    # lists into the parameter lists (pre), and copy them back out
+    # afterwards (post), including a list return value.
+    cross_pre: Block = field(default_factory=lambda: Block([]))
+    cross_post: Block = field(default_factory=lambda: Block([]))
     def __repr__(self) -> str:
         return self.format_repr()
     def format_repr(self, indent: int = 0) -> str:
@@ -180,6 +186,7 @@ class Sprite():
 class Module():
     sprites: list[Sprite]
     entry_point : Function | None = None
+    global_lists: list[ListInfo] = field(default_factory=list)
 
     def __repr__(self) -> str:
         return self.format_repr()

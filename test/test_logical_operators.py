@@ -36,12 +36,13 @@ class LogicalOperatorTests(unittest.TestCase):
         module = build("""
             sprite Main {
                 fn main() -> int {
-                    if 1 < 2 && 3 < 4 { return 0; }
+                    let a: int = 1;
+                    if a < 2 && a < 4 { return 0; }
                     return 1;
                 }
             }
         """)
-        branch = module.sprites[0].func[0].instr.instr[0]
+        branch = next(i for i in module.sprites[0].func[0].instr.instr if isinstance(i, Branch))
         self.assertIsInstance(branch, Branch)
         self.assertIsInstance(branch.cond, And)
 
@@ -49,12 +50,13 @@ class LogicalOperatorTests(unittest.TestCase):
         module = build("""
             sprite Main {
                 fn main() -> int {
-                    if 1 > 2 || 3 < 4 { return 0; }
+                    let a: int = 1;
+                    if a > 2 || a < 4 { return 0; }
                     return 1;
                 }
             }
         """)
-        branch = module.sprites[0].func[0].instr.instr[0]
+        branch = next(i for i in module.sprites[0].func[0].instr.instr if isinstance(i, Branch))
         self.assertIsInstance(branch, Branch)
         self.assertIsInstance(branch.cond, Or)
 

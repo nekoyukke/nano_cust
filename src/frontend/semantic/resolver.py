@@ -230,7 +230,12 @@ class Resolver():
                 self.scope = self.scope.push()
                 ret = False
                 for i in node.instr:
-                    ret = ret or self.visit_stmt(i)
+                    # Visit every statement even after a return: the
+                    # short-circuit in ``ret or visit(...)`` used to skip
+                    # resolving unreachable code entirely, leaving its
+                    # symbols unset for IR generation.
+                    if self.visit_stmt(i):
+                        ret = True
                 self.scope = self.scope.pop()
                 return ret
             case _:
@@ -416,23 +421,41 @@ class Resolver():
         # fuckin'program
         self.scope = self.scope.push()
         # for mb, ms in zip(node.member, sym_cls.member): # ms looks like Microsoft.
+        # Register every field and method before resolving initializers,
+        # so an initializer may reference other fields of the new object
+        # (in any declaration order) and call its methods.  Initializers
+        # run at ``new`` time in declaration order; a field read before
+        # its own initializer has run yields its default value.
         for i in range(len(node.member)):
             mb, ms = node.member[i], sym_cls.member[i]
             tp:types.Type = self.TypeDef2Type(mb.contract)
             if isinstance(tp, types.ListType):
                 self.CallError("クラスの list 型フィールドはまだサポートされていません。", mb)
                 continue
-            if mb.left:
-                if (tp_left := self.visit_expr(mb.left)):
-                    if tp != tp_left:
-                        self.CallError(f"型が違います。設定元:{tp}, 検知先: {tp_left}", node)
-                        return
             self.ctx.member_type[ms] = tp
             mb.tp = tp
             mb.name.sym = ms
             self.scope.sym[mb.name.ident] = ms
-        for method_symbol in sym_cls.method:
+        for method_symbol, method_node in zip(sym_cls.method, node.method):
             self.scope.sym[method_symbol.fnc.name] = method_symbol
+            parms = [
+                self.TypeDef2Type(parameter.type)
+                for parameter in method_node.params
+            ]
+            for parameter_symbol, parameter_type in zip(
+                method_symbol.fnc.parms, parms
+            ):
+                self.ctx.args_type[parameter_symbol] = parameter_type
+            self.ctx.method_type[method_symbol] = types.Function(
+                self.TypeDef2Type(method_node.result), parms
+            )
+        for i in range(len(node.member)):
+            mb, ms = node.member[i], sym_cls.member[i]
+            if mb.left:
+                if (tp_left := self.visit_expr(mb.left)):
+                    if self.ctx.member_type[ms] != tp_left:
+                        self.CallError(f"型が違います。設定元:{self.ctx.member_type[ms]}, 検知先: {tp_left}", node)
+                        return
         # for md,cmd in zip(node.method, sym_cls.method):
         for i in range(len(node.method)):
             md, cmd = node.method[i], sym_cls.method[i]
