@@ -150,6 +150,8 @@ class Parser():
                     stmt = self.class_node()
                 case TokenType.SPRITE:
                     stmt = self.sprite_node()
+                case TokenType.IMPORT:
+                    stmt = self.import_node()
                 case TokenType.FN:
                     token = self.peek()
                     self.CallError(
@@ -199,7 +201,7 @@ class Parser():
             case TokenType.IMPORT:
                 token = self.peek()
                 self.CallError(
-                    "import はまだサポートされていません。",
+                    "import はトップレベルでのみ使えます。",
                     _base.ASTNode(token.line, token.column, token.len),
                 )
             case TokenType.CLASS:
@@ -214,6 +216,15 @@ class Parser():
                 expr = self._expr_entry()
                 self.consume(TokenType.SEMI, "セミコロンがありません！")
                 return _stmt.ExprStmt(expr.line, expr.col, expr.len, expr,)
+
+    def import_node(self) -> _stmt.ImportNode:
+        token = self.advance()  # import
+        path = self.consume(TokenType.STRING, 'import の後には "path.nc" のような文字列が必要です')
+        self.consume(TokenType.SEMI, "import の後にはセミコロンが必要です")
+        return _stmt.ImportNode(
+            token.line, token.column, token.len,
+            self.decode_string_literal(path),
+        )
 
     def save_node(self) -> _stmt.SaveNode:
         self.advance()

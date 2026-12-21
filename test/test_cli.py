@@ -48,7 +48,7 @@ class CommandLineTests(unittest.TestCase):
                 self.assertEqual(main([str(source), "--check"]), 1)
             self.assertIn("予期しない文字", stderr.getvalue())
 
-    def test_check_reports_import_as_unsupported(self):
+    def test_check_reports_import_inside_function_as_error(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "program.nc"
             source.write_text(
@@ -58,7 +58,7 @@ class CommandLineTests(unittest.TestCase):
             stderr = StringIO()
             with redirect_stderr(stderr):
                 self.assertEqual(main([str(source), "--check"]), 1)
-            self.assertIn("import はまだサポートされていません", stderr.getvalue())
+            self.assertIn("import はトップレベルでのみ使えます", stderr.getvalue())
 
     def test_check_rejects_a_return_only_inside_a_while_loop(self):
         with tempfile.TemporaryDirectory() as directory:

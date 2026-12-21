@@ -27,8 +27,14 @@ from src.backend.ir.value import ListInfo, Number, String, Variable
 class SB3Emitter:
     """Lower the Scratch-oriented IR into a self-contained Scratch 3 project."""
 
-    def __init__(self, module: Module) -> None:
+    def __init__(self, module: Module, sounds: list[dict[str, Any]] | None = None) -> None:
         self.module = module
+        # Embedded .wav assets: dicts with name/data/rate/sample_count,
+        # collected by the compiler front end from PlaySound("x.wav")
+        # literals.  Every sprite target lists every sound (Scratch looks
+        # sounds up by name on the target that plays them); the asset bytes
+        # themselves are stored once, keyed by md5.
+        self.sound_assets: list[dict[str, Any]] = sounds or []
         # Each source ``sprite`` remains a distinct Scratch target.  Function
         # calls across targets use the explicit broadcast calling convention
         # below; source sprites are not merely namespaces.
@@ -80,6 +86,7 @@ class SB3Emitter:
         self.broadcasts: dict[str, str] = {}
         self.broadcast_ids: dict[str, str] = {}
         self.uses_pen = False
+        self.uses_music = False
 
         for sprite_index, sprite in enumerate(self.sprites):
             for function in sprite.func:
@@ -433,6 +440,22 @@ class SB3Emitter:
             "rotationCenterY": 0,
         }
 
+    def sound_entries(self) -> list[dict[str, Any]]:
+        entries = []
+        for sound in self.sound_assets:
+            asset_id = md5(sound["data"]).hexdigest()
+            self.assets[f"{asset_id}.wav"] = sound["data"]
+            entries.append({
+                "name": sound["name"],
+                "assetId": asset_id,
+                "dataFormat": "wav",
+                "format": "",
+                "rate": sound["rate"],
+                "sampleCount": sound["sample_count"],
+                "md5ext": f"{asset_id}.wav",
+            })
+        return entries
+
     def new_id(self, prefix: str) -> str:
         self.counter += 1
         return f"{prefix}{self.counter}"
@@ -591,6 +614,8 @@ class SB3Emitter:
                 "Contains": ("operator_contains", ("STRING1", "STRING2")),
                 "Round": ("operator_round", ("NUM",)),
                 "Timer": ("sensing_timer", ()),
+                "Tempo": ("music_getTempo", ()),
+                "Volume": ("sound_volume", ()),
             }
             math_operations = {
                 "Abs": "abs", "Floor": "floor", "Ceil": "ceiling", "Sqrt": "sqrt",
@@ -620,6 +645,8 @@ class SB3Emitter:
                 opcode, inputs = reporters[expression.name]
             except KeyError as error:
                 raise NotImplementedError(f"unsupported builtin reporter: {expression.name}") from error
+            if opcode.startswith("music_"):
+                self.uses_music = True
             block_id = self.block(opcode, parent=parent)
             for input_name, value in zip(inputs, expression.params):
                 self.reporter_input(block_id, input_name, self.expr(value))
@@ -1097,13 +1124,47 @@ class SB3Emitter:
                 "ChangeX": ("motion_changexby", ("DX",)), "ChangeY": ("motion_changeyby", ("DY",)),
                 "GlideTo": ("motion_glidesecstoxy", ("SECS", "X", "Y")),
                 "ResetTimer": ("sensing_resettimer", ()),
+                "PlayNote": ("music_playNoteForBeats", ("NOTE", "BEATS")),
+                "PlayDrum": ("music_playDrumForBeats", ("DRUM", "BEATS")),
+                "Rest": ("music_restForBeats", ("BEATS",)),
+                "SetInstrument": ("music_setInstrument", ("INSTRUMENT",)),
+                "SetTempo": ("music_setTempo", ("TEMPO",)),
+                "ChangeTempo": ("music_changeTempo", ("TEMPO",)),
+                "StopSounds": ("sound_stopallsounds", ()),
+                "SetVolume": ("sound_setvolumeto", ("VOLUME",)),
+                "ChangeVolume": ("sound_changevolumeby", ("VOLUME",)),
             }
+            if statement.name in ("PlaySound", "PlaySoundWait"):
+                opcode = (
+                    "sound_play" if statement.name == "PlaySound"
+                    else "sound_playuntildone"
+                )
+                block_id = self.block(opcode, parent=parent)
+                value = statement.params[0]
+                if isinstance(value, ImmExpr) and isinstance(value.value, String):
+                    # Literal: "sounds/shot.wav" plays the embedded sound
+                    # named "shot"; a bare name plays that sound directly.
+                    # Emit the normal shadow menu block the GUI generates.
+                    name = value.value.value
+                    if name.lower().endswith(".wav"):
+                        name = Path(name).stem
+                    menu = self.block("sound_sounds_menu", parent=block_id)
+                    self.blocks[menu]["shadow"] = True
+                    self.blocks[menu]["fields"] = {"SOUND_MENU": [name, None]}
+                    self.blocks[block_id]["inputs"]["SOUND_MENU"] = [1, menu]
+                else:
+                    self.reporter_input(
+                        block_id, "SOUND_MENU", self.expr(value)
+                    )
+                return block_id
             try:
                 opcode, inputs = opcodes[statement.name]
             except KeyError as error:
                 raise NotImplementedError(f"unsupported builtin: {statement.name}") from error
             if opcode.startswith("pen_"):
                 self.uses_pen = True
+            if opcode.startswith("music_"):
+                self.uses_music = True
             block_id = self.block(opcode, parent=parent)
             for input_name, value in zip(inputs, statement.params):
                 self.reporter_input(block_id, input_name, self.expr(value))
@@ -1462,7 +1523,8 @@ class SB3Emitter:
                    if self.return_flag_stack_id in used_list_ids else {}),
             },
             "broadcasts": {}, "blocks": self.blocks, "comments": {}, "currentCostume": 0,
-            "costumes": [self.default_costume("costume1")], "sounds": [], "volume": 100, "layerOrder": layer_order,
+            "costumes": [self.default_costume("costume1")],
+            "sounds": self.sound_entries(), "volume": 100, "layerOrder": layer_order,
             "tempo": 60, "videoTransparency": 50, "videoState": "on", "textToSpeechLanguage": None,
         }
 
@@ -1482,17 +1544,26 @@ class SB3Emitter:
                 self.target(sprite, layer_order)
                 for layer_order, sprite in enumerate(self.sprites, start=1)
             ]],
-            "monitors": [], "extensions": ["pen"] if self.uses_pen else [], "meta": {"semver": "3.0.0", "vm": "0.2.0", "agent": "nano_cust"},
+            "monitors": [],
+            "extensions": [
+                *(["pen"] if self.uses_pen else []),
+                *(["music"] if self.uses_music else []),
+            ],
+            "meta": {"semver": "3.0.0", "vm": "0.2.0", "agent": "nano_cust"},
         }
 
 
-def compile_to_sb3(module: Module, output_path: str | Path) -> Path:
+def compile_to_sb3(
+    module: Module,
+    output_path: str | Path,
+    sounds: list[dict[str, Any]] | None = None,
+) -> Path:
     """Write ``module`` as a Scratch 3 ``.sb3`` archive and return its path."""
     destination = Path(output_path)
     if destination.suffix != ".sb3":
         destination = destination.with_suffix(".sb3")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    emitter = SB3Emitter(module)
+    emitter = SB3Emitter(module, sounds)
     project = emitter.project()
     with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("project.json", json.dumps(project, ensure_ascii=False, separators=(",", ":")))

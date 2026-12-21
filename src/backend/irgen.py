@@ -33,7 +33,7 @@ VALUE_BUILTIN_REPORTERS = {
     "MouseX", "MouseY", "Random", "Join", "ToString", "ToNumber",
     "LetterOf", "TextLength", "Round",
     "Abs", "Floor", "Ceil", "Sqrt", "Sin", "Cos", "Tan", "Asin", "Acos",
-    "Atan", "Ln", "Log", "Exp", "Exp10", "Timer",
+    "Atan", "Ln", "Log", "Exp", "Exp10", "Timer", "Tempo", "Volume",
 }
 
 class IRGenerator:

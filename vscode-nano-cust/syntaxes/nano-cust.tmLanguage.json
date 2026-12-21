@@ -43,6 +43,7 @@
       { "name": "support.function.looks.nano-cust", "match": "\\b(?:Say|SayFor|Think|ThinkFor|Show|Hide|NextCostume|SetSize|ChangeSize|ClearEffects)\\b(?=\\s*\\()" },
       { "name": "support.function.sensing.nano-cust", "match": "\\b(?:KeyPressed|MousePressed|MouseX|MouseY|Timer|ResetTimer)\\b(?=\\s*\\()" },
       { "name": "support.function.control.nano-cust", "match": "\\bWait\\b(?=\\s*\\()" },
+      { "name": "support.function.sound.nano-cust", "match": "\\b(?:PlayNote|PlayDrum|Rest|SetInstrument|SetTempo|ChangeTempo|Tempo|PlaySound|PlaySoundWait|StopSounds|SetVolume|ChangeVolume|Volume)\\b(?=\\s*\\()" },
       { "name": "support.function.math.nano-cust", "match": "\\b(?:Random|Round|Abs|Floor|Ceil|Sqrt|Sin|Cos|Tan|Asin|Acos|Atan|Ln|Log|Exp|Exp10)\\b(?=\\s*\\()" },
       { "name": "support.function.string.nano-cust", "match": "\\b(?:Join|LetterOf|TextLength|Contains)\\b(?=\\s*\\()" },
       { "name": "support.function.conversion.nano-cust", "match": "\\b(?:ToString|ToNumber)\\b(?=\\s*\\()" },

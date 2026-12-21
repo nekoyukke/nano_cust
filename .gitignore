@@ -51,3 +51,7 @@ venv.bak/
 .idea/
 
 docs/Use_AI/
+
+# Generated demo sounds and projects
+examples/sounds/*.wav
+examples/*.sb3

@@ -12,6 +12,9 @@
 - 条件分岐、ループ、再帰
 - 関数はデフォルトで「再描画せずに実行」（`@unwarp` で解除）
 - Scratch の移動・ペンブロックを組み込み関数として利用
+- `import "path.nc";` でファイル分割（同名 Sprite の統合つき）
+- ゲームエンジン（`engine/engine.nc`）: エンティティ、入力、2D 物理・タイルマップ、レイキャスト 3D、パーティクル、HUD テキスト
+- 音: 音楽ノート再生（Scratch 音楽拡張）と wav ファイルの埋め込み再生
 
 ## はじめ方
 
@@ -43,6 +46,8 @@ sprite Main {
 ## サンプル
 
 [マンデルブロー集合](examples/mandelbrot.nc)は、ペンでフラクタルを描画するサンプルです。`&&`、入れ子の `while`、小数演算、ペン操作をまとめて確認できます。
+
+[ゲームエンジン](engine/README.md)を使ったデモとして、レイキャスト FPS（[examples/fps_demo.nc](examples/fps_demo.nc)）と 2D プラットフォーマー（[examples/platformer_demo.nc](examples/platformer_demo.nc)）があります。デモの効果音 wav は生成物なので、コンパイル前に `python examples/sounds/make_sounds.py` を実行してください。
 
 ## コマンドライン
 

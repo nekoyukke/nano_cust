@@ -77,6 +77,25 @@ BUILTIN_FUNCTIONS: dict[str, tuple[types.Type, list[types.Type]]] = {
     "GlideTo": (types.NumberType(), [types.NumberType(), types.NumberType(), types.NumberType()]),
     "ResetTimer": (types.NumberType(), []),
     "Timer": (types.NumberType(), []),
+    # Music extension (Scratch "music" blocks).  Note numbers are MIDI
+    # numbers (60 = middle C); durations are in beats.
+    "PlayNote": (types.NumberType(), [types.NumberType(), types.NumberType()]),
+    "PlayDrum": (types.NumberType(), [types.NumberType(), types.NumberType()]),
+    "Rest": (types.NumberType(), [types.NumberType()]),
+    "SetInstrument": (types.NumberType(), [types.NumberType()]),
+    "SetTempo": (types.NumberType(), [types.NumberType()]),
+    "ChangeTempo": (types.NumberType(), [types.NumberType()]),
+    "Tempo": (types.NumberType(), []),
+    # Sound files.  A string literal ending in .wav names a file relative
+    # to the main source file; the compiler embeds it in the .sb3 and the
+    # sound is known by the file stem.  A non-literal argument is a sound
+    # name at runtime (it must match an embedded stem).
+    "PlaySound": (types.NumberType(), [types.StringType()]),
+    "PlaySoundWait": (types.NumberType(), [types.StringType()]),
+    "StopSounds": (types.NumberType(), []),
+    "SetVolume": (types.NumberType(), [types.NumberType()]),
+    "ChangeVolume": (types.NumberType(), [types.NumberType()]),
+    "Volume": (types.NumberType(), []),
 }
 
 class Resolver():

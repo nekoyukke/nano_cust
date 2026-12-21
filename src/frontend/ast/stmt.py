@@ -59,7 +59,8 @@ class BlockStmt(Stmt):
 
 @dataclass(repr=False)
 class ProgramStmt(Stmt):
-    instr: list[SpriteDeclStmt | ClassDeclStmt]
+    # ImportNode はローダー（main.load_program）が展開して取り除く。
+    instr: list[SpriteDeclStmt | ClassDeclStmt | ImportNode]
 
 # 制御構文系
 @dataclass(repr=False)
