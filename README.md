@@ -47,7 +47,7 @@ sprite Main {
 
 [マンデルブロー集合](examples/mandelbrot.nc)は、ペンでフラクタルを描画するサンプルです。`&&`、入れ子の `while`、小数演算、ペン操作をまとめて確認できます。
 
-[ゲームエンジン](engine/README.md)を使ったデモとして、レイキャスト FPS（[examples/fps_demo.nc](examples/fps_demo.nc)）と 2D プラットフォーマー（[examples/platformer_demo.nc](examples/platformer_demo.nc)）があります。デモの効果音 wav は生成物なので、コンパイル前に `python examples/sounds/make_sounds.py` を実行してください。
+[ゲームエンジン](engine/README.md)を使ったデモとして、レイキャスト FPS（[examples/fps_demo.nc](examples/fps_demo.nc)）、2D プラットフォーマー（[examples/platformer_demo.nc](examples/platformer_demo.nc)）、ブラックホールシミュレーション（[examples/blackhole_demo.nc](examples/blackhole_demo.nc)）があります。デモの効果音 wav は生成物なので、コンパイル前に `python examples/sounds/make_sounds.py` を実行してください。
 
 ## コマンドライン
 

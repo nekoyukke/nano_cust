@@ -95,7 +95,15 @@ class IRGenerator:
         # Handle counter for a fieldless class in a single-class program,
         # where no field list length can serve as the counter.
         self.class_counter: dict[symbol.ClassSymbol, Variable] = {}
-        self.temps: list[Variable] = []
+        # Temporaries are pooled per function, not per sprite.  A caller
+        # temp can be live across a light call (a chunked loop's bound, the
+        # left operand of ``f() + g()``), and a sprite-wide pool let the
+        # callee's own temps overwrite it -- a 300-iteration chunked loop
+        # calling a function stopped at 256 because the callee's result
+        # temp replaced the bound.  Distinct pools per function keep light
+        # calls safe; recursive calls share the pool but save/restore every
+        # variable in their frame.
+        self.temp_pools: dict[int | None, list[Variable]] = {}
         self.sprite_variable: dict[symbol.Symbol, Variable] = {}
         self.sprite_list: dict[symbol.Symbol, ListInfo] = {}
         self.list_parameters: dict[symbol.ArgsSymbol, ListInfo] = {}
@@ -139,14 +147,23 @@ class IRGenerator:
             self.temp_floor, self.temp_pos = old_floor, old_pos
 
     def get_temp(self):
-        """あたらしいtempを生成して返す"""
-        if (self.temp_pos >= len(self.temps)):
-            # new one
-            temp = self.new_variable(f"temp{len(self.temps)}", True)
-            self.temps.append(temp)
+        """あたらしいtempを生成して返す（関数ごとのプールから）"""
+        key = (
+            id(self.current_function_symbol)
+            if self.current_function_symbol is not None
+            else None
+        )
+        pool = self.temp_pools.setdefault(key, [])
+        if self.temp_pos >= len(pool):
+            # Unique name per cell: Scratch variables are identified by id,
+            # but duplicate names would confuse the GUI variable list.
+            temp = self.new_variable(
+                f"temp{len(pool)}_{self.count + 1}", True
+            )
+            pool.append(temp)
             self.sprite[self.sprite_pos].variables.append(temp)
-        temp = self.temps[self.temp_pos]
-        self.temp_pos+=1
+        temp = pool[self.temp_pos]
+        self.temp_pos += 1
         return temp
 
     @property
@@ -499,6 +516,8 @@ class IRGenerator:
             self.current_addr = (
                 hidden[function.hidden_this] if function.hidden_addr else None
             )
+            self.temp_pos = 0
+            self.temp_floor = 0
             function.instr = self.visit_stmt_entry(function_node.body)
             self.current_function_symbol = old_function_symbol
             self.current_annotations = old_annotations
@@ -977,8 +996,8 @@ class IRGenerator:
                     if isinstance(node.left, expr.RangeExpr):
                         start = self.visit_expr(node.left.start)
                         end = self.visit_expr(node.left.end)
-                        index = self.get_temp()
-                        bound = self.get_temp()
+                        index = self.new_cell("loop_index")
+                        bound = self.new_cell("loop_bound")
                         return [
                             *initial,
                             *start.stmt,
@@ -1041,9 +1060,11 @@ class IRGenerator:
             case stmt.WhileStmt():
                 condition = self.as_bool(self.visit_expr(node.cond))
                 assert isinstance(condition.exp, BoolExpr)
+                # Create the yield counter before lowering the body so a
+                # recursive call inside saves it in its frame.
+                yield_init, yield_check = self.yield_check()
                 with self.reserve_temps():
                     body = self.visit_stmt_entry(node.loop)
-                yield_init, yield_check = self.yield_check()
                 body.instr = [*yield_check, *body.instr]
                 return [*condition.stmt, *yield_init,
                         While(condition.exp, body)]
@@ -1058,9 +1079,12 @@ class IRGenerator:
                         self.sprite[self.sprite_pos].variables.append(element)
                     start = self.visit_expr(node.iterator.start)
                     end = self.visit_expr(node.iterator.end)
-                    bound = self.get_temp()
-                    # Created before the body so a recursive call inside it
-                    # saves this cell in its frame like other live variables.
+                    # Dedicated cells, created before the body: the bound
+                    # is live across calls in the body, so it cannot be a
+                    # temp the callee may reuse, and creating it before
+                    # lowering the body makes a recursive call inside save
+                    # it in its frame like other live variables.
+                    bound = self.new_cell("loop_bound")
                     chunk_end = self.new_cell("chunk_end")
                     with self.reserve_temps():
                         body = self.visit_stmt_entry(node.loop)
@@ -1097,8 +1121,8 @@ class IRGenerator:
                     element = self.new_variable(self._storage_name(node.variable.sym))
                     self.sprite_variable[node.variable.sym] = element
                     self.sprite[self.sprite_pos].variables.append(element)
-                index = self.get_temp()
-                bound = self.get_temp()
+                index = self.new_cell("loop_index")
+                bound = self.new_cell("loop_bound")
                 chunk_end = self.new_cell("chunk_end")
                 with self.reserve_temps():
                     body = self.visit_stmt_entry(node.loop)
@@ -1906,7 +1930,7 @@ class IRGenerator:
         return transfers
 
     def copy_list(self, source: ListInfo, destination: ListInfo) -> list[Stmt]:
-        index = self.get_temp()
+        index = self.new_cell("copy_index")
         bound = self.new_cell("copy_bound")
         # The bound is captured after the reset, so copying a list onto
         # itself still copies nothing, as the length-checking form did.

@@ -1,5 +1,6 @@
 import json
 import tempfile
+from dataclasses import fields, is_dataclass
 import unittest
 import zipfile
 from pathlib import Path
@@ -42,6 +43,33 @@ def opcodes(proj: dict) -> list[str]:
         block["opcode"]
         for target in proj["targets"]
         for block in target["blocks"].values()
+    ]
+
+
+def variables_in(value) -> dict:
+    """Every Variable object referenced under an IR node, keyed by id."""
+    found = {}
+    if isinstance(value, VariableExpr):
+        found[id(value.value)] = value.value
+    if isinstance(value, Move):
+        found[id(value.result)] = value.result
+    if isinstance(value, Call):
+        # Do not walk into the callee body.
+        return {**found, **variables_in(value.params)}
+    if is_dataclass(value):
+        for field in fields(value):
+            found.update(variables_in(getattr(value, field.name)))
+    elif isinstance(value, list):
+        for item in value:
+            found.update(variables_in(item))
+    return found
+
+
+def loop_bounds(module) -> list:
+    return [
+        variable
+        for variable in module.sprites[0].variables
+        if "__nc_loop_bound_" in variable.name
     ]
 
 
@@ -352,7 +380,9 @@ class CodegenOverheadTests(unittest.TestCase):
             sprite Main {
                 fn main() -> int {
                     let xs: list int = 0..5;
-                    return xs.pop();
+                    let y: int = xs.pop();
+                    Say(ToString(y));
+                    return y;
                 }
             }
         """)
@@ -451,3 +481,94 @@ class NoyieldTests(unittest.TestCase):
                     fn main() -> int { return 0; }
                 }
             """)
+
+    def test_chunked_loop_bound_survives_calls_in_body(self):
+        # Regression: the bound lived in a sprite-wide temp, so a callee's
+        # own temp overwrote it and a 300-iteration loop stopped at 256.
+        module = build("""
+            sprite Main {
+                let total: int = 0;
+                fn inner(x: int) -> int { return x + 1; }
+                fn bump(x: int) -> int { return inner(x); }
+                fn main() -> int {
+                    for i in 0..300 { total += bump(i); }
+                    return total;
+                }
+            }
+        """)
+        bounds = loop_bounds(module)
+        self.assertEqual(len(bounds), 1)
+        for function in module.sprites[0].func:
+            if function.name == "main":
+                continue
+            self.assertNotIn(id(bounds[0]), variables_in(function.instr))
+
+    def test_temporaries_are_per_function(self):
+        # f() + g(): the left result temp is live across the second call,
+        # so it must not be a temp the callee itself uses.
+        module = build("""
+            sprite Main {
+                fn inner(x: int) -> int { return x + 1; }
+                fn bump(x: int) -> int { return inner(x) * 10; }
+                fn main() -> int { return bump(1) + bump(2); }
+            }
+        """)
+        by_name = {f.name: f for f in module.sprites[0].func}
+        main_temps = [
+            v for v in variables_in(by_name["main"].instr).values()
+            if ".temp" in v.name
+        ]
+        bump_temps = [
+            v for v in variables_in(by_name["bump"].instr).values()
+            if ".temp" in v.name
+        ]
+        self.assertTrue(main_temps)
+        self.assertTrue(bump_temps)
+        self.assertFalse({id(v) for v in main_temps} & {id(v) for v in bump_temps})
+
+    def test_nested_and_callee_chunked_loops_have_distinct_bounds(self):
+        module = build("""
+            sprite Main {
+                let total: int = 0;
+                fn work(n: int) -> int {
+                    let s: int = 0;
+                    for j in 0..n { s += j; }
+                    return s;
+                }
+                fn main() -> int {
+                    for i in 0..300 {
+                        for k in 0..2 { total += work(k); }
+                    }
+                    return total;
+                }
+            }
+        """)
+        bounds = loop_bounds(module)
+        self.assertEqual(len(bounds), 3)
+        self.assertEqual(len({id(b) for b in bounds}), 3)
+
+    def test_recursive_chunked_loop_bound_is_frame_saved(self):
+        # The bound cell is created before the body is lowered, so the
+        # recursive call's frame save includes it.
+        module = build("""
+            sprite Main {
+                fn rec(n: int) -> int {
+                    let s: int = 0;
+                    for i in 0..300 {
+                        if n > 0 { s += rec(n - 1); }
+                    }
+                    return s;
+                }
+                fn main() -> int { return rec(1); }
+            }
+        """)
+        bounds = loop_bounds(module)
+        self.assertEqual(len(bounds), 1)
+        rec = next(f for f in module.sprites[0].func if f.name == "rec")
+        pushes = [
+            item for item in all_instructions(rec.instr.instr)
+            if isinstance(item, ListPush)
+            and isinstance(item.value, VariableExpr)
+            and item.value.value is bounds[0]
+        ]
+        self.assertTrue(pushes)
