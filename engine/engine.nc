@@ -159,7 +159,7 @@ sprite Main {
         eng_font.push(23861);
         eng_font.push(18727);
         eng_font.push(24557);
-        eng_font.push(24573);
+        eng_font.push(23901);
         eng_font.push(11114);
         eng_font.push(27556);
         eng_font.push(11123);
@@ -189,7 +189,7 @@ sprite Main {
         eng_font.push(1488);
         eng_font.push(448);
         eng_font.push(9346);
-        eng_font.push(25218);
+        eng_font.push(25251);
         eng_font.push(21157);
         eng_font.push(9216);
         eng_font.push(5265);
@@ -637,8 +637,12 @@ sprite Main {
         return TextLength(text) * 4 * size;
     }
     // 左上 (x, y) から size 倍で描く。大文字・数字・記号のみ（小文字は空白扱い）。
+    // ピクセルは中心同士を結ぶ線で描き、太さは size の 0.72 倍に抑える。
+    // ペンの丸キャップが隣のピクセルまで食うと文字の内側（0や8の穴）が
+    // 潰れて読めなくなるため、ピクセル間に必ず隙間を残す。
     @noyield
     fn eng_text(x: number, y: number, size: number, color: string, text: string) -> int {
+        let thick: number = size * 0.72;
         for ci in 0..TextLength(text) {
             let ch: string = LetterOf(ci + 1, text);
             let gi: int = eng_char_index(ch);
@@ -654,17 +658,21 @@ sprite Main {
                             run += 1;
                         } else {
                             if run > 0 {
-                                eng_rect(x + (ci * 4 + col - run) * size + run * size / 2,
+                                eng_line(x + (ci * 4 + col - run) * size + size / 2,
                                          y - row * size - size / 2,
-                                         run * size, size, color);
+                                         x + (ci * 4 + col - 1) * size + size / 2,
+                                         y - row * size - size / 2,
+                                         color, thick);
                                 run = 0;
                             }
                         }
                     }
                     if run > 0 {
-                        eng_rect(x + (ci * 4 + 3 - run) * size + run * size / 2,
+                        eng_line(x + (ci * 4 + 3 - run) * size + size / 2,
                                  y - row * size - size / 2,
-                                 run * size, size, color);
+                                 x + (ci * 4 + 2) * size + size / 2,
+                                 y - row * size - size / 2,
+                                 color, thick);
                     }
                 }
             }

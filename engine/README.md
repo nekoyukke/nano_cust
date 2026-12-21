@@ -149,6 +149,7 @@ wav はゲーム側で `PlaySound("sounds/shot.wav")` のようにリテラル�
 ### テキスト
 `eng_text(x, y, size, color, text)` — 3x5 ピクセルフォント。
 大文字・数字・記号のみ（小文字は空白扱い）。左上座標指定。
+読みやすさのため `size` は 2 以上を推奨（高さ10px）。
 `eng_text_width(text, size)` で幅が取れます。
 
 ## デモ
